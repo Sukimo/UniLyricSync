@@ -12,7 +12,7 @@ per-character colour transitions at runtime using TMP vertex colour animation.
 ## Install
 
 **Option A — .unitypackage**
-1. Download `UniLyricSync_v1.0.0.unitypackage` from [Releases](https://github.com/Sukimo/UniLyricSync/releases)
+1. Download `UniLyricSync_v1.1.0.unitypackage` from [Releases](https://github.com/Sukimo/UniLyricSync/releases)
 2. Double-click → Import All
 3. If prompted: `Window → TextMeshPro → Import TMP Essential Resources`
 
@@ -23,14 +23,14 @@ https://github.com/Sukimo/UniLyricSync.git
 ```
 
 **Option C — Drop folder**
-Copy `Assets/UniLyricSync/` into your project's `Assets/` folder directly
+Copy `UniLyricSync/` into your project's `Packages/` folder directly
 
 ---
 
 ## Quick Start
 
 1. Right-click in Project → **Create → UniLyricSync → Lyric Data**
-2. Open **Window → UniLyricSync**
+2. Open **Window → UniLyricSync** — or click **Open in UniLyricSync** in the asset Inspector
 3. Drag your AudioClip into the Audio field — waveform bakes automatically
 4. Click **Set Lyrics** → paste your lyrics → Apply
 5. Click on the **Trigger Track** to place markers — auto-links words in order
@@ -162,8 +162,9 @@ TextMeshProUGUI Inspector:
 ## File Structure
 
 ```
-Assets/UniLyricSync/
+UniLyricSync/
 ├── Editor/
+│   ├── UniLyricDataEditor.cs       ← Custom Inspector — Open in UniLyricSync button
 │   ├── UniLyricSyncWindow.cs       ← EditorWindow — IMGUI timeline
 │   ├── UniLyricWaveformBaker.cs    ← Bakes AudioClip → Texture2D
 │   └── UniLyricSync.Editor.asmdef  ← Editor only, excluded from builds
@@ -199,6 +200,7 @@ Assets/UniLyricSync/
 | Colour not changing in game | Override Color Tags is ON | Disable on TMP component |
 | No sound in Editor preview | — | Check system audio is not muted |
 | Play after clip ends does nothing | — | Press Stop first then Play |
+| Special characters not highlighted | Using V1.0 wordInfo approach | Update to V1.1 |
 
 ---
 
