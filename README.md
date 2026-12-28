@@ -2,7 +2,7 @@
 **Unity 6.0+ · TextMeshPro · Editor Tool (v2.0.0)**
 
 Word-by-word lyric colour highlighting synced to an `AudioClip`.
-Author word timing ranges on a Timeline EditorWindow (`Editor → Data → Runtime` 3-layer split), and play back smooth deterministic `TMP_Text` vertex colour transitions at runtime.
+Author word timing ranges on a Timeline EditorWindow, and play back smooth deterministic `TMP_Text` vertex colour transitions at runtime.
 
 > Demo project → [UniLyricSync-demo](https://github.com/Sukimo/UniLyricSync-demo)
 
@@ -104,24 +104,24 @@ TextMeshProUGUI Inspector:
 
 ---
 
-## Architecture (3-Layer Split)
+## File Structure
 
 ```
 UniLyricSync/
-├── Runtime/                        ← Layer 2 (Data) & Layer 3 (Runtime)
-│   ├── UniLyricData.cs             ← ScriptableObject data contract + Validate()
+├── Runtime/
+│   ├── UniLyricData.cs             ← ScriptableObject lyric data asset + Validate()
 │   ├── UniLyricMarker.cs           ← Range + char-span marker struct
-│   ├── UniLyricValidationIssue.cs  ← Shared validation issue struct
+│   ├── UniLyricValidationIssue.cs  ← Validation issue struct
 │   ├── UniLyricEvaluator.cs        ← Stateless evaluator shared by Runtime & Editor Preview
 │   ├── UniLyricPlayer.cs           ← MonoBehaviour runtime player
 │   └── UniLyricSync.Runtime.asmdef
-├── Editor/                         ← Layer 1 (Editor-only, excluded from builds)
-│   ├── UniLyricSyncWindow.cs       ← Main EditorWindow orchestrator
+├── Editor/                         ← Editor-only, excluded from builds
+│   ├── UniLyricSyncWindow.cs       ← Main EditorWindow
 │   ├── TimelineTracksView.cs       ← Ruler, Audio Track, Trigger Track (range markers)
 │   ├── TimelineViewport.cs         ← Zoom/scroll math
-│   ├── LyricPreviewView.cs         ← WYSIWYG preview via UniLyricEvaluator
+│   ├── LyricPreviewView.cs         ← Live preview via UniLyricEvaluator
 │   ├── UniLyricWaveformBaker.cs    ← RAM + Library/ disk waveform cache
-│   ├── EditorAudioPreview.cs       ← Isolated UnityEditor.AudioUtil wrapper
+│   ├── EditorAudioPreview.cs       ← AudioUtil preview wrapper
 │   ├── UniLyricEditorState.cs      ← SessionState / EditorPrefs UI state
 │   ├── UniLyricDataEditor.cs       ← Custom Inspector + Validation display
 │   └── UniLyricSync.Editor.asmdef
