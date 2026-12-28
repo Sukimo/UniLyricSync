@@ -20,20 +20,11 @@ namespace UniLyricSync
         [Tooltip("Cached copy of the word string - used by the editor for display only.")]
         public string word;
 
-        [Tooltip("When true, this marker uses overrideColor instead of UniLyricData.highlightColor.")]
-        public bool useOverrideColor;
-
-        [Tooltip("Per-marker highlight color. Only active when useOverrideColor is true.")]
-        public Color overrideColor;
-
-        // Convenience constructor used by the editor when placing a marker
         public UniLyricMarker(float time, int wordIndex, string word)
         {
             this.time = time;
             this.wordIndex = wordIndex;
             this.word = word;
-            this.useOverrideColor = false;
-            this.overrideColor = Color.white;
         }
     }
 }

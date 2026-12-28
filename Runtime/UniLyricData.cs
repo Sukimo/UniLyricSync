@@ -4,21 +4,16 @@ using UnityEngine;
 
 namespace UniLyricSync
 {
-    public enum HighlightEffect
-    {
-        ColorOnly = 0,
-        ScaleAndColor = 1,
-        WaveAndColor = 2
-    }
-
     [CreateAssetMenu(
         fileName = "NewUniLyricData",
         menuName = "UniLyricSync/Lyric Data",
         order = 0)]
     public class UniLyricData : ScriptableObject
     {
+        private static readonly char[] WordSeparators = { ' ', '\n', '\r', '\t' };
+
         [Header("Audio")]
-        [Tooltip("AudioClip to play. Use Load Type: Decompress On Load for waveform baking.")]
+        [Tooltip("AudioClip to play. Use Load Type: Compressed In Memory (or Decompress On Load) for waveform baking; use Streaming on Mobile via platform overrides if needed.")]
         public AudioClip audioClip;
 
         [Header("Lyrics")]
@@ -45,31 +40,7 @@ namespace UniLyricSync
         [Header("Transition")]
         [Tooltip("0 = instant snap. Higher = slower lerp. Framerate-independent.")]
         [Range(0f, 1f)]
-        public float transitionSmoothness = 0.08f;   // used as: pow(smoothness, deltaTime)
-
-        // ── Effect ───────────────────────────────────────────────────────────
-        [Header("Effect")]
-        public HighlightEffect effect = HighlightEffect.ColorOnly;
-
-        [Tooltip("Scale effect: how much the active word grows. 1.0 = no scale, 1.2 = 20% bigger.")]
-        [Range(1f, 2f)]
-        public float scaleAmount = 1.15f;
-
-        [Tooltip("Scale effect: how fast the scale pulses (cycles per second).")]
-        [Range(1f, 30f)]
-        public float scaleSpeed = 8f;
-
-        [Tooltip("Wave effect: vertical bounce height in pixels.")]
-        [Range(0.5f, 20f)]
-        public float waveAmplitude = 3f;
-
-        [Tooltip("Wave effect: how fast the wave moves (cycles per second).")]
-        [Range(1f, 30f)]
-        public float waveSpeed = 12f;
-
-        [Tooltip("Wave effect: phase offset between adjacent characters (radians).")]
-        [Range(0f, 3f)]
-        public float waveSpread = 0.9f;
+        public float transitionSmoothness = 0.08f;
 
         // ── End marker ───────────────────────────────────────────────────────
         [Header("End Marker")]
@@ -78,20 +49,89 @@ namespace UniLyricSync
                  "0 = disabled (last word stays highlighted until playback stops).")]
         public float endMarkerTime = 0f;
 
-        // ── Waveform cache (Editor only) ─────────────────────────────────────
-        [HideInInspector]
-        public Texture2D waveformTexture;
+        [NonSerialized] private string _cachedLyricsSource;
+        [NonSerialized] private string[] _cachedWords;
 
         // ── Helpers ──────────────────────────────────────────────────────────
-        public string[] Words =>
-            string.IsNullOrWhiteSpace(lyricsText)
-                ? Array.Empty<string>()
-                : lyricsText.Split(
-                    new[] { ' ', '\n', '\r', '\t' },
-                    StringSplitOptions.RemoveEmptyEntries);
+        public string[] Words
+        {
+            get
+            {
+                if (_cachedWords != null && string.Equals(_cachedLyricsSource, lyricsText, StringComparison.Ordinal))
+                    return _cachedWords;
+
+                _cachedLyricsSource = lyricsText;
+                _cachedWords = string.IsNullOrWhiteSpace(lyricsText)
+                    ? Array.Empty<string>()
+                    : lyricsText.Split(WordSeparators, StringSplitOptions.RemoveEmptyEntries);
+                return _cachedWords;
+            }
+        }
+
+        /// <summary>
+        /// Enforces Data invariants for both Editor and script-created/hand-edited assets:
+        /// removes out-of-range markers, clamps timestamps, syncs cached word strings,
+        /// and sorts markers chronologically if out of order.
+        /// Returns true if any marker was modified.
+        /// </summary>
+        public bool ValidateAndNormalize()
+        {
+            if (markers == null)
+            {
+                markers = new List<UniLyricMarker>();
+                return true;
+            }
+
+            string[] words = Words;
+            float maxTime = audioClip != null && audioClip.length > 0f ? audioClip.length : float.MaxValue;
+            bool changed = false;
+
+            for (int i = markers.Count - 1; i >= 0; i--)
+            {
+                UniLyricMarker m = markers[i];
+                if (m.wordIndex < 0 || m.wordIndex >= words.Length)
+                {
+                    markers.RemoveAt(i);
+                    changed = true;
+                    continue;
+                }
+
+                float clampedTime = Mathf.Clamp(m.time, 0f, maxTime);
+                string expectedWord = words[m.wordIndex];
+
+                if (!Mathf.Approximately(m.time, clampedTime) ||
+                    !string.Equals(m.word, expectedWord, StringComparison.Ordinal))
+                {
+                    m.time = clampedTime;
+                    m.word = expectedWord;
+                    markers[i] = m;
+                    changed = true;
+                }
+            }
+
+            bool needsSort = false;
+            for (int i = 1; i < markers.Count; i++)
+            {
+                if (markers[i].time < markers[i - 1].time)
+                {
+                    needsSort = true;
+                    break;
+                }
+            }
+
+            if (needsSort)
+            {
+                SortMarkers();
+                changed = true;
+            }
+
+            return changed;
+        }
 
         public int GetActiveWordIndex(float time)
         {
+            if (markers == null || markers.Count == 0) return -1;
+
             int active = -1;
             for (int i = 0; i < markers.Count; i++)
             {
@@ -103,19 +143,5 @@ namespace UniLyricSync
 
         public void SortMarkers() =>
             markers.Sort((a, b) => a.time.CompareTo(b.time));
-
-        public Color GetHighlightColorForWord(int wordIndex)
-        {
-            for (int i = 0; i < markers.Count; i++)
-            {
-                if (markers[i].wordIndex == wordIndex && markers[i].useOverrideColor)
-                {
-                    Color c = markers[i].overrideColor;
-                    c.a = Mathf.Max(c.a, 0.05f); // never fully transparent
-                    return c;
-                }
-            }
-            return highlightColor;
-        }
     }
 }

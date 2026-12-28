@@ -1,4 +1,3 @@
-// Editor-only. Will NOT be included in player builds.
 using UnityEditor;
 using UnityEngine;
 
@@ -9,17 +8,15 @@ namespace UniLyricSync.Editor
     {
         public override void OnInspectorGUI()
         {
-            // ── Open button ───────────────────────────────────────────────────
-            GUI.color = new Color(0.55f, 0.85f, 1f);
-            if (GUILayout.Button("Open in UniLyricSync", GUILayout.Height(28)))
-            {
-                UniLyricSyncWindow.OpenWithData((UniLyricData)target);
-            }
-            GUI.color = Color.white;
+            UniLyricData data = (UniLyricData)target;
 
-            EditorGUILayout.Space(4);
+            GUILayout.Space(6);
+            GUI.backgroundColor = new Color(0.25f, 0.55f, 0.85f);
+            if (GUILayout.Button("Open in UniLyricSync", GUILayout.Height(30)))
+                UniLyricSyncWindow.OpenWithData(data);
+            GUI.backgroundColor = Color.white;
+            GUILayout.Space(6);
 
-            // ── Draw default inspector below the button ────────────────────────
             DrawDefaultInspector();
         }
     }
