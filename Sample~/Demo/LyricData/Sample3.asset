@@ -12,35 +12,49 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d1bcd42b44c21dd4785886b9efb54011, type: 3}
   m_Name: Sample3
   m_EditorClassIdentifier: UniLyricSync.Runtime::UniLyricSync.UniLyricData
+  schemaVersion: 2
   audioClip: {fileID: 8300000, guid: 9c36d847c8310d74d9ee73a451af0b48, type: 3}
   lyricsText: Every word comes alive when the music plays
   markers:
-  - time: 0.05657826
-    wordIndex: 0
-    word: Every
-  - time: 0.2621075
-    wordIndex: 1
-    word: word
-  - time: 0.43761554
-    wordIndex: 2
-    word: comes
-  - time: 0.7157714
-    wordIndex: 3
-    word: alive
-  - time: 0.9940647
-    wordIndex: 4
-    word: when
-  - time: 1.1142454
-    wordIndex: 5
-    word: the
-  - time: 1.2181647
-    wordIndex: 6
-    word: music
-  - time: 1.6084392
-    wordIndex: 7
-    word: plays
-  highlightColor: {r: 1, g: 1, b: 1, a: 1}
-  defaultColor: {r: 0.55, g: 0.55, b: 0.55, a: 1}
-  doneColor: {r: 0.35, g: 0.35, b: 0.35, a: 1}
-  transitionSmoothness: 0.08
-  endMarkerTime: 1.8901758
+  - startTime: 0.05657826
+    endTime: 0.2621075
+    charStart: 0
+    charLength: 5
+  - startTime: 0.2621075
+    endTime: 0.43761554
+    charStart: 6
+    charLength: 4
+  - startTime: 0.43761554
+    endTime: 0.7157714
+    charStart: 11
+    charLength: 5
+  - startTime: 0.7157714
+    endTime: 0.9940647
+    charStart: 17
+    charLength: 5
+  - startTime: 0.9940647
+    endTime: 1.1142454
+    charStart: 23
+    charLength: 4
+  - startTime: 1.1142454
+    endTime: 1.2181647
+    charStart: 28
+    charLength: 3
+  - startTime: 1.2181647
+    endTime: 1.6084392
+    charStart: 32
+    charLength: 5
+  - startTime: 1.6084392
+    endTime: 1.8901758
+    charStart: 38
+    charLength: 5
+  defaultColor:
+    serializedVersion: 2
+    rgba: 4287401100
+  highlightColor:
+    serializedVersion: 2
+    rgba: 4294967295
+  doneColor:
+    serializedVersion: 2
+    rgba: 4284111450
+  transitionDuration: 0.08

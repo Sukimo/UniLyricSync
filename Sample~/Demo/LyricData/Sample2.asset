@@ -12,23 +12,33 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d1bcd42b44c21dd4785886b9efb54011, type: 3}
   m_Name: Sample2
   m_EditorClassIdentifier: UniLyricSync.Runtime::UniLyricSync.UniLyricData
+  schemaVersion: 2
   audioClip: {fileID: 8300000, guid: 1ba66fe244908fe489b2ee123be6d773, type: 3}
   lyricsText: Feel the beat now
   markers:
-  - time: 0.18433781
-    wordIndex: 0
-    word: Feel
-  - time: 0.3068131
-    wordIndex: 1
-    word: the
-  - time: 0.42178994
-    wordIndex: 2
-    word: beat
-  - time: 0.6317476
-    wordIndex: 3
-    word: now
-  highlightColor: {r: 1, g: 1, b: 1, a: 1}
-  defaultColor: {r: 0.55, g: 0.55, b: 0.55, a: 1}
-  doneColor: {r: 0.35, g: 0.35, b: 0.35, a: 1}
-  transitionSmoothness: 0.08
-  endMarkerTime: 0.85670227
+  - startTime: 0.18433781
+    endTime: 0.3068131
+    charStart: 0
+    charLength: 4
+  - startTime: 0.3068131
+    endTime: 0.42178994
+    charStart: 5
+    charLength: 3
+  - startTime: 0.42178994
+    endTime: 0.6317476
+    charStart: 9
+    charLength: 4
+  - startTime: 0.6317476
+    endTime: 0.85670227
+    charStart: 14
+    charLength: 3
+  defaultColor:
+    serializedVersion: 2
+    rgba: 4287401100
+  highlightColor:
+    serializedVersion: 2
+    rgba: 4294967295
+  doneColor:
+    serializedVersion: 2
+    rgba: 4284111450
+  transitionDuration: 0.08

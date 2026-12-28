@@ -6,490 +6,710 @@ using UnityEngine;
 namespace UniLyricSync.Editor
 {
     /// <summary>
-    /// Renders and handles input for the Ruler, Audio Track, and Trigger Track.
-    /// Uses GUI.BeginClip to prevent zoomed markers/playheads from overlapping the label column,
-    /// and enforces marker wordIndex and selection invariants on add/drag/delete.
+    /// Type A Timeline layout: separate Ruler, Audio Track (waveform + scrubbing), and Trigger Track (range markers),
+    /// plus a horizontal scrollbar. All marker mutations flow through <see cref="SerializedProperty"/>.
     /// </summary>
-    [Serializable]
     internal sealed class TimelineTracksView
     {
-        private const float MarkerWidth = 2f;
-        private const float MarkerHitW = 12f;
+        public const float LabelWidth = 90f;
+        private const float RulerHeight = 22f;
+        private const float AudioTrackHeight = 72f;
+        private const float TriggerTrackHeight = 54f;
+        private const float ScrollbarHeight = 14f;
+        private const float HandleWidth = 10f;
+        private const float MinMarkerDuration = 0.02f;
 
-        [SerializeField] private int _selectedMarker = -1;
+        private enum DragMode
+        {
+            None,
+            Scrub,
+            MoveStartPin,
+            MoveMarker,
+            ResizeStart,
+            ResizeEnd
+        }
 
-        private int _draggingMarkerWordIndex = -1;
-        private bool _isDragging;
-        private bool _isScrubbing;
+        private DragMode _dragMode = DragMode.None;
+        private int _dragMarkerIndex = -1;
+        private float _dragStartMouseTime;
+        private float _dragOrigStartTime;
+        private float _dragOrigEndTime;
 
         private GUIStyle _trackLabelStyle;
+        private GUIStyle _clippedMiniLabel;
+        private GUIStyle _markerLabelStyle;
 
-        public int SelectedMarker
-        {
-            get => _selectedMarker;
-            set => _selectedMarker = value;
-        }
+        public float LastTrackWidth { get; private set; } = 400f;
 
         public void ResetInteraction()
         {
-            _selectedMarker = -1;
-            _draggingMarkerWordIndex = -1;
-            _isDragging = false;
-            _isScrubbing = false;
+            _dragMode = DragMode.None;
+            _dragMarkerIndex = -1;
         }
 
-        public void ClampSelection(UniLyricData data)
+        public void DrawAndHandleLayout(
+            UniLyricData data,
+            SerializedObject serializedObject,
+            SerializedProperty markersProp,
+            TimelineViewport viewport,
+            float duration,
+            ref float playheadTime,
+            ref float startPinTime,
+            ref int selectedMarkerIndex,
+            bool isPlaying,
+            Action<float> onScrubPlayhead,
+            Action<float> onAddMarkerAtTime,
+            Action<int> onDeleteMarker,
+            Action onSortMarkers,
+            Action onScheduleWaveformBake,
+            Action repaint)
         {
-            if (data == null || data.markers == null || _selectedMarker >= data.markers.Count)
-                _selectedMarker = -1;
-        }
+            EnsureStyles();
 
-        public static int FindMarkerIndexByWordIndex(UniLyricData data, int wordIndex)
-        {
-            if (data == null || data.markers == null) return -1;
-            for (int i = 0; i < data.markers.Count; i++)
+            float totalHeight = RulerHeight + AudioTrackHeight + TriggerTrackHeight + ScrollbarHeight + 4f;
+            Rect outerRect = GUILayoutUtility.GetRect(10f, totalHeight, GUILayout.ExpandWidth(true));
+
+            float trackX = outerRect.x + LabelWidth;
+            float trackW = Mathf.Max(60f, outerRect.width - LabelWidth);
+            if (Event.current.type == EventType.Repaint)
+                LastTrackWidth = trackW;
+
+            float y = outerRect.y;
+            Rect rulerLabelRect = new Rect(outerRect.x, y, LabelWidth, RulerHeight);
+            Rect rulerRect = new Rect(trackX, y, trackW, RulerHeight);
+            y += RulerHeight;
+
+            Rect audioLabelRect = new Rect(outerRect.x, y, LabelWidth, AudioTrackHeight);
+            Rect audioRect = new Rect(trackX, y, trackW, AudioTrackHeight);
+            y += AudioTrackHeight;
+
+            Rect triggerLabelRect = new Rect(outerRect.x, y, LabelWidth, TriggerTrackHeight);
+            Rect triggerRect = new Rect(trackX, y, trackW, TriggerTrackHeight);
+            y += TriggerTrackHeight + 2f;
+
+            Rect scrollRect = new Rect(trackX, y, trackW, ScrollbarHeight);
+
+            float safeDuration = Mathf.Max(1f, duration);
+            float contentWidth = viewport.GetContentWidth(trackW, safeDuration);
+            float maxScroll = Mathf.Max(0f, contentWidth - trackW);
+            viewport.ClampScroll(maxScroll);
+            startPinTime = Mathf.Clamp(startPinTime, 0f, safeDuration);
+
+            // Draw sections
+            DrawRuler(rulerLabelRect, rulerRect, viewport, safeDuration, playheadTime, startPinTime);
+            DrawAudioTrack(audioLabelRect, audioRect, data, viewport, safeDuration, playheadTime, startPinTime, onScheduleWaveformBake);
+            DrawTriggerTrack(triggerLabelRect, triggerRect, data, viewport, safeDuration, playheadTime, startPinTime, selectedMarkerIndex);
+
+            // Bottom separator & scrollbar
+            if (Event.current.type == EventType.Repaint)
             {
-                if (data.markers[i].wordIndex == wordIndex)
-                    return i;
+                EditorGUI.DrawRect(new Rect(outerRect.x, triggerRect.yMax - 0.5f, outerRect.width, 0.5f),
+                    new Color(0f, 0f, 0f, 0.5f));
             }
-            return -1;
+
+            if (maxScroll > 0f)
+                viewport.ScrollX = GUI.HorizontalScrollbar(scrollRect, viewport.ScrollX, trackW, 0f, contentWidth);
+
+            // Input
+            HandleEvents(
+                rulerRect,
+                audioRect,
+                triggerRect,
+                data,
+                serializedObject,
+                markersProp,
+                viewport,
+                safeDuration,
+                maxScroll,
+                ref playheadTime,
+                ref startPinTime,
+                ref selectedMarkerIndex,
+                isPlaying,
+                onScrubPlayhead,
+                onAddMarkerAtTime,
+                onDeleteMarker,
+                onSortMarkers,
+                repaint);
         }
 
         // ══════════════════════════════════════════════════════════════════════
         // RULER
         // ══════════════════════════════════════════════════════════════════════
-        public void DrawRuler(
+        private void DrawRuler(
+            Rect labelRect,
             Rect rulerRect,
-            float windowWidth,
-            float labelWidth,
-            UniLyricData data,
             TimelineViewport viewport,
-            float playheadTime)
+            float duration,
+            float playheadTime,
+            float startPinTime)
         {
-            if (Event.current.type != EventType.Repaint) return;
-
-            EditorGUI.DrawRect(new Rect(0f, rulerRect.y, windowWidth, rulerRect.height),
-                               new Color(0.15f, 0.15f, 0.15f, 1f));
-            EditorGUI.DrawRect(new Rect(0f, rulerRect.y, labelWidth, rulerRect.height),
-                               new Color(0.18f, 0.18f, 0.18f, 1f));
-
-            if (data == null || data.audioClip == null || data.audioClip.length <= 0f)
+            if (Event.current.type != EventType.Repaint)
                 return;
 
-            float duration = data.audioClip.length;
-            float tickStep = viewport.ChooseTickStep(duration, rulerRect.width);
-            Color tickColor = new Color(0.55f, 0.55f, 0.55f, 1f);
+            EditorGUI.DrawRect(labelRect, new Color(0.18f, 0.18f, 0.18f, 1f));
+            EditorGUI.DrawRect(rulerRect, new Color(0.15f, 0.16f, 0.18f, 1f));
+
+            float step = viewport.ChooseTickStep(rulerRect.width);
+            float startSec = Mathf.Floor(Mathf.Max(0f, viewport.ScreenXToTime(rulerRect, rulerRect.x)) / step) * step;
+            float endSec = Mathf.Min(duration + step, viewport.ScreenXToTime(rulerRect, rulerRect.xMax) + step);
+            Color tickColor = new Color(0.55f, 0.58f, 0.62f, 1f);
 
             GUI.BeginClip(rulerRect);
-            for (float t = 0f; t <= duration + 0.001f; t += tickStep)
+            for (float t = startSec; t <= endSec + 0.0001f; t += step)
             {
-                float localX = viewport.TimeToX(t, rulerRect, duration) - rulerRect.x;
-                if (localX < -50f || localX > rulerRect.width + 50f) continue;
+                float localX = viewport.TimeToScreenX(rulerRect, t) - rulerRect.x;
+                if (localX < -50f || localX > rulerRect.width + 50f)
+                    continue;
 
-                EditorGUI.DrawRect(
-                    new Rect(localX, rulerRect.height * 0.55f, 0.5f, rulerRect.height * 0.45f),
-                    tickColor);
-
-                GUI.color = new Color(0.65f, 0.65f, 0.65f);
-                GUI.Label(new Rect(localX + 2f, 2f, 48f, 14f),
-                          TimelineViewport.FormatTime(t), EditorStyles.miniLabel);
+                EditorGUI.DrawRect(new Rect(localX, rulerRect.height * 0.55f, 1f, rulerRect.height * 0.45f), tickColor);
+                GUI.color = new Color(0.70f, 0.72f, 0.75f);
+                GUI.Label(new Rect(localX + 3f, 2f, 54f, 14f), TimelineViewport.FormatTime(t), EditorStyles.miniLabel);
                 GUI.color = Color.white;
             }
 
-            DrawPlayheadLineLocal(rulerRect, duration, viewport, playheadTime);
+            // Start Pin handle (green)
+            float pinLocalX = viewport.TimeToScreenX(rulerRect, startPinTime) - rulerRect.x;
+            if (pinLocalX >= -8f && pinLocalX <= rulerRect.width + 8f)
+            {
+                EditorGUI.DrawRect(new Rect(pinLocalX - 1f, 0f, 2f, rulerRect.height), new Color(0.20f, 0.85f, 0.45f, 0.85f));
+                EditorGUI.DrawRect(new Rect(pinLocalX - 5f, 1f, 10f, 11f), new Color(0.20f, 0.85f, 0.45f, 1f));
+            }
+
+            DrawPlayheadLocal(rulerRect, viewport, playheadTime);
             GUI.EndClip();
         }
 
         // ══════════════════════════════════════════════════════════════════════
         // AUDIO TRACK
         // ══════════════════════════════════════════════════════════════════════
-        public void DrawAudioTrack(
-            Rect audioTrackRect,
+        private void DrawAudioTrack(
             Rect labelRect,
-            float windowWidth,
+            Rect audioRect,
             UniLyricData data,
             TimelineViewport viewport,
+            float duration,
             float playheadTime,
-            Action requestBake)
+            float startPinTime,
+            Action onScheduleWaveformBake)
         {
-            if (Event.current.type != EventType.Repaint) return;
-            EnsureStyles();
-
-            EditorGUI.DrawRect(new Rect(0f, audioTrackRect.y, windowWidth, audioTrackRect.height),
-                               new Color(0.13f, 0.19f, 0.28f, 1f));
+            if (Event.current.type != EventType.Repaint)
+                return;
 
             EditorGUI.DrawRect(labelRect, new Color(0.16f, 0.16f, 0.16f, 1f));
-            GUI.Label(new Rect(labelRect.x + 8f, labelRect.y + 6f, labelRect.width - 10f, 16f),
-                      "Audio", _trackLabelStyle);
+            EditorGUI.DrawRect(audioRect, new Color(0.12f, 0.17f, 0.25f, 1f));
 
-            AudioClip clip = data != null ? data.audioClip : null;
+            GUI.Label(new Rect(labelRect.x + 8f, labelRect.y + 8f, labelRect.width - 12f, 16f), "Audio", _trackLabelStyle);
+
+            AudioClip clip = data != null ? data.AudioClip : null;
             if (clip != null)
             {
-                GUI.Label(new Rect(labelRect.x + 8f, labelRect.y + 22f, labelRect.width - 10f, 14f),
-                          clip.name, EditorStyles.miniLabel);
+                GUI.color = new Color(0.70f, 0.74f, 0.78f);
+                GUI.Label(new Rect(labelRect.x + 8f, labelRect.y + 26f, labelRect.width - 12f, 14f), clip.name, _clippedMiniLabel);
+                GUI.color = Color.white;
             }
 
-            Texture2D waveform = clip != null ? UniLyricWaveformBaker.GetCached(clip) : null;
-            if (waveform != null)
+            GUI.BeginClip(audioRect);
+            if (clip != null)
             {
-                Rect uvRect = viewport.GetUVRect();
-                GUI.DrawTextureWithTexCoords(audioTrackRect, waveform, uvRect);
-            }
-            else if (clip != null)
-            {
-                GUI.color = new Color(1f, 1f, 1f, 0.4f);
-                GUI.Label(new Rect(audioTrackRect.x + 12f, audioTrackRect.y + 24f, 300f, 20f),
-                          "Baking waveform…");
+                Texture2D waveform = UniLyricWaveformBaker.GetCached(clip);
+                if (waveform != null)
+                {
+                    float clipWidth = Mathf.Max(1f, clip.length * viewport.Zoom);
+                    Rect waveRect = new Rect(-viewport.ScrollX, 0f, clipWidth, audioRect.height);
+                    GUI.DrawTexture(waveRect, waveform, ScaleMode.StretchToFill);
+                }
+                else
+                {
+                    GUI.color = new Color(1f, 1f, 1f, 0.45f);
+                    GUI.Label(new Rect(12f, 26f, 240f, 18f), "Baking waveform...");
+                    GUI.color = Color.white;
+                    onScheduleWaveformBake?.Invoke();
+                }
+
+                GUI.color = new Color(0.45f, 0.75f, 1f, 0.95f);
+                GUI.Label(new Rect(8f, 4f, Mathf.Max(0f, audioRect.width - 16f), 16f),
+                    $"{clip.name}  ·  {clip.length:F2}s", EditorStyles.miniBoldLabel);
                 GUI.color = Color.white;
-                requestBake?.Invoke();
             }
             else
             {
-                GUI.color = new Color(1f, 1f, 1f, 0.25f);
-                GUI.Label(new Rect(audioTrackRect.x + 12f, audioTrackRect.y + 24f, 300f, 20f),
-                          "← assign an AudioClip");
+                GUI.color = new Color(1f, 1f, 1f, 0.35f);
+                GUI.Label(new Rect(12f, 26f, 280f, 18f), "Assign an AudioClip in the panel below (or preview silently)");
                 GUI.color = Color.white;
             }
 
-            if (clip != null)
-            {
-                GUI.color = new Color(0.35f, 0.65f, 0.95f, 1f);
-                GUI.Label(new Rect(audioTrackRect.x + 8f, audioTrackRect.y + 4f, 300f, 16f),
-                          $"{clip.name}  ·  {clip.length:F1}s",
-                          EditorStyles.miniBoldLabel);
-                GUI.color = Color.white;
+            DrawStartPinLocal(audioRect, viewport, startPinTime);
+            DrawPlayheadLocal(audioRect, viewport, playheadTime);
+            GUI.EndClip();
 
-                GUI.BeginClip(audioTrackRect);
-                DrawPlayheadLineLocal(audioTrackRect, clip.length, viewport, playheadTime);
-                GUI.EndClip();
-            }
+            EditorGUI.DrawRect(new Rect(labelRect.x, audioRect.yMax - 0.5f, labelRect.width + audioRect.width, 0.5f),
+                new Color(0f, 0f, 0f, 0.45f));
         }
 
         // ══════════════════════════════════════════════════════════════════════
-        // TRIGGER TRACK
+        // TRIGGER TRACK (RANGE MARKERS)
         // ══════════════════════════════════════════════════════════════════════
-        public void DrawTriggerTrack(
-            Rect triggerTrackRect,
+        private void DrawTriggerTrack(
             Rect labelRect,
-            float windowWidth,
+            Rect triggerRect,
             UniLyricData data,
             TimelineViewport viewport,
-            float playheadTime)
+            float duration,
+            float playheadTime,
+            float startPinTime,
+            int selectedMarkerIndex)
         {
-            if (Event.current.type != EventType.Repaint || data == null) return;
-            EnsureStyles();
+            if (data == null)
+                return;
 
-            EditorGUI.DrawRect(new Rect(0f, triggerTrackRect.y, windowWidth, triggerTrackRect.height),
-                               new Color(0.15f, 0.17f, 0.13f, 1f));
+            bool isRepaint = Event.current.type == EventType.Repaint;
 
-            EditorGUI.DrawRect(labelRect, new Color(0.16f, 0.16f, 0.16f, 1f));
-            GUI.Label(new Rect(labelRect.x + 8f, labelRect.y + 6f, labelRect.width - 10f, 16f),
-                      "Triggers", _trackLabelStyle);
-            GUI.color = new Color(0.7f, 0.7f, 0.7f);
-            GUI.Label(new Rect(labelRect.x + 8f, labelRect.y + 22f, labelRect.width - 10f, 14f),
-                      $"{data.markers.Count} markers", EditorStyles.miniLabel);
-            GUI.color = Color.white;
-
-            if (data.markers.Count == 0 && data.audioClip != null)
+            if (isRepaint)
             {
-                GUI.color = new Color(1f, 1f, 1f, 0.3f);
-                GUI.Label(new Rect(triggerTrackRect.x + triggerTrackRect.width * 0.5f - 80f,
-                                   triggerTrackRect.y + 15f, 160f, 18f),
-                          "click to add trigger", EditorStyles.centeredGreyMiniLabel);
+                EditorGUI.DrawRect(labelRect, new Color(0.16f, 0.16f, 0.16f, 1f));
+                EditorGUI.DrawRect(triggerRect, new Color(0.14f, 0.16f, 0.13f, 1f));
+
+                GUI.Label(new Rect(labelRect.x + 8f, labelRect.y + 8f, labelRect.width - 12f, 16f), "Triggers", _trackLabelStyle);
+                GUI.color = new Color(0.70f, 0.72f, 0.70f);
+                GUI.Label(new Rect(labelRect.x + 8f, labelRect.y + 26f, labelRect.width - 12f, 14f),
+                    $"{data.Markers.Length} markers", _clippedMiniLabel);
                 GUI.color = Color.white;
             }
 
-            float clipLength = data.audioClip != null ? data.audioClip.length : 0f;
+            UniLyricMarker[] markers = data.Markers;
+            string lyrics = data.LyricsText;
 
-            GUI.BeginClip(triggerTrackRect);
-            if (clipLength > 0f)
+            if (isRepaint && markers.Length == 0)
             {
-                for (int i = 0; i < data.markers.Count; i++)
-                    DrawMarkerLocal(i, triggerTrackRect, clipLength, data, viewport);
-
-                if (data.endMarkerTime > 0f)
-                {
-                    float ex = viewport.TimeToX(data.endMarkerTime, triggerTrackRect, clipLength) - triggerTrackRect.x;
-                    EditorGUI.DrawRect(new Rect(ex - 1f, 0f, 2f, triggerTrackRect.height),
-                                       new Color(0.4f, 0.85f, 1f, 0.9f));
-                    GUI.color = new Color(0.4f, 0.85f, 1f);
-                    GUI.Label(new Rect(ex + 3f, 2f, 40f, 14f), "END", EditorStyles.miniLabel);
-                    GUI.color = Color.white;
-                }
-
-                DrawPlayheadLineLocal(triggerTrackRect, clipLength, viewport, playheadTime);
+                GUI.color = new Color(1f, 1f, 1f, 0.32f);
+                GUI.Label(triggerRect, "Click here to place word markers, or press Auto-Split Words", EditorStyles.centeredGreyMiniLabel);
+                GUI.color = Color.white;
             }
-            GUI.EndClip();
 
-            EditorGUI.DrawRect(new Rect(0f, triggerTrackRect.yMax - 0.5f, windowWidth, 0.5f),
-                               new Color(0f, 0f, 0f, 0.5f));
+            GUI.BeginClip(triggerRect);
+
+            // Draw unselected markers first, then selected marker on top
+            for (int i = 0; i < markers.Length; i++)
+            {
+                if (i == selectedMarkerIndex)
+                    continue;
+                DrawSingleMarkerLocal(triggerRect, markers[i], i, lyrics, viewport, selected: false, isRepaint);
+            }
+
+            if (selectedMarkerIndex >= 0 && selectedMarkerIndex < markers.Length)
+                DrawSingleMarkerLocal(triggerRect, markers[selectedMarkerIndex], selectedMarkerIndex, lyrics, viewport, selected: true, isRepaint);
+
+            if (isRepaint)
+            {
+                DrawStartPinLocal(triggerRect, viewport, startPinTime);
+                DrawPlayheadLocal(triggerRect, viewport, playheadTime);
+            }
+
+            GUI.EndClip();
+        }
+
+        private void DrawSingleMarkerLocal(
+            Rect triggerRect,
+            UniLyricMarker m,
+            int index,
+            string lyrics,
+            TimelineViewport viewport,
+            bool selected,
+            bool isRepaint)
+        {
+            float x0 = m.startTime * viewport.Zoom - viewport.ScrollX;
+            float x1 = Mathf.Max(x0 + 6f, m.endTime * viewport.Zoom - viewport.ScrollX);
+            if (x1 < 0f || x0 > triggerRect.width)
+                return;
+
+            var rect = new Rect(x0, 6f, x1 - x0, triggerRect.height - 12f);
+            float handleW = Mathf.Min(HandleWidth, rect.width * 0.35f);
+            var leftHandle = new Rect(rect.x - 2f, rect.y, handleW + 2f, rect.height);
+            var rightHandle = new Rect(rect.xMax - handleW, rect.y, handleW + 2f, rect.height);
+
+            EditorGUIUtility.AddCursorRect(leftHandle, MouseCursor.ResizeHorizontal);
+            EditorGUIUtility.AddCursorRect(rightHandle, MouseCursor.ResizeHorizontal);
+            if (selected)
+            {
+                var bodyRect = new Rect(leftHandle.xMax, rect.y, Mathf.Max(0f, rightHandle.x - leftHandle.xMax), rect.height);
+                if (bodyRect.width > 0f)
+                    EditorGUIUtility.AddCursorRect(bodyRect, MouseCursor.MoveArrow);
+            }
+
+            if (!isRepaint)
+                return;
+
+            Color fill = selected
+                ? new Color(1f, 0.78f, 0.22f, 0.45f)
+                : new Color(0.82f, 0.68f, 0.14f, 0.26f);
+            Color border = selected
+                ? new Color(1f, 0.88f, 0.35f, 1f)
+                : new Color(0.92f, 0.78f, 0.20f, 0.85f);
+
+            EditorGUI.DrawRect(rect, fill);
+            EditorGUI.DrawRect(new Rect(rect.x, rect.y, 2f, rect.height), border);
+            EditorGUI.DrawRect(new Rect(rect.xMax - 2f, rect.y, 2f, rect.height), border);
+            EditorGUI.DrawRect(new Rect(rect.x, rect.y, rect.width, 1f), border);
+            EditorGUI.DrawRect(new Rect(rect.x, rect.yMax - 1f, rect.width, 1f), border);
+
+            if (selected)
+            {
+                var gripColor = new Color(1f, 0.96f, 0.62f, 0.95f);
+                float gripH = Mathf.Min(22f, rect.height * 0.55f);
+                float gripY = rect.y + (rect.height - gripH) * 0.5f;
+                EditorGUI.DrawRect(new Rect(rect.x + 1f, gripY, 3f, gripH), gripColor);
+                EditorGUI.DrawRect(new Rect(rect.xMax - 4f, gripY, 3f, gripH), gripColor);
+            }
+
+            string word = UniLyricEvaluator.GetMarkerSubstring(lyrics, in m);
+            string label = string.IsNullOrEmpty(word) ? $"#{index}" : word;
+            GUI.Label(new Rect(rect.x + 6f, rect.y + 4f, Mathf.Max(0f, rect.width - 12f), rect.height - 8f),
+                label, _markerLabelStyle);
         }
 
         // ══════════════════════════════════════════════════════════════════════
         // INPUT HANDLING
         // ══════════════════════════════════════════════════════════════════════
-        public void HandleEvents(
+        private void HandleEvents(
             Rect rulerRect,
-            Rect audioTrackRect,
-            Rect triggerTrackRect,
-            float windowWidth,
-            float windowHeight,
-            float labelWidth,
+            Rect audioRect,
+            Rect triggerRect,
             UniLyricData data,
+            SerializedObject serializedObject,
+            SerializedProperty markersProp,
             TimelineViewport viewport,
-            EditorAudioPreview audio,
+            float duration,
+            float maxScroll,
+            ref float playheadTime,
+            ref float startPinTime,
+            ref int selectedMarkerIndex,
+            bool isPlaying,
+            Action<float> onScrubPlayhead,
+            Action<float> onAddMarkerAtTime,
+            Action<int> onDeleteMarker,
+            Action onSortMarkers,
             Action repaint)
         {
-            if (data == null || data.audioClip == null || data.audioClip.length <= 0f)
-                return;
-
             Event e = Event.current;
-            float clipLength = data.audioClip.length;
+            Vector2 mouse = e.mousePosition;
 
-            // ScrollWheel zoom / pan
-            if (e.type == EventType.ScrollWheel
-                && new Rect(labelWidth, 0f, windowWidth - labelWidth, windowHeight).Contains(e.mousePosition))
+            bool overTracks = rulerRect.Contains(mouse) || audioRect.Contains(mouse) || triggerRect.Contains(mouse);
+
+            // ScrollWheel: zoom around mouse (Alt + scroll to pan)
+            if (e.type == EventType.ScrollWheel && overTracks)
             {
                 if (e.alt)
-                    viewport.Pan(e.delta.y * 0.01f);
+                    viewport.Pan(e.delta.y * 28f, maxScroll);
                 else
-                    viewport.ZoomAroundMouse(e.mousePosition.x, audioTrackRect, clipLength, e.delta.y);
+                    viewport.ZoomAroundMouse(mouse.x, audioRect, e.delta.y);
 
                 e.Use();
                 repaint?.Invoke();
                 return;
             }
 
-            // Scrubbing in ruler or audio track
-            bool inScrubZone = rulerRect.Contains(e.mousePosition) || audioTrackRect.Contains(e.mousePosition);
-            if (e.type == EventType.MouseDown && e.button == 0 && inScrubZone)
+            if (e.type == EventType.MouseDown)
             {
-                _isScrubbing = true;
-                float t = viewport.XToTime(e.mousePosition.x, audioTrackRect, clipLength);
-                audio.ScrubTo(data.audioClip, t);
-                repaint?.Invoke();
-                e.Use();
-                return;
-            }
+                // Ruler: Right-click menu, Alt/Pin drag Start Pin, Left-click scrub
+                if (rulerRect.Contains(mouse))
+                {
+                    GUI.FocusControl(null);
+                    float clickedTime = Mathf.Clamp(viewport.ScreenXToTime(rulerRect, mouse.x), 0f, duration);
 
-            if (_isScrubbing)
-            {
-                if (e.type == EventType.MouseDrag)
-                {
-                    float t = viewport.XToTime(e.mousePosition.x, audioTrackRect, clipLength);
-                    audio.ScrubTo(data.audioClip, t);
-                    repaint?.Invoke();
-                    e.Use();
-                    return;
-                }
-                if (e.type == EventType.MouseUp)
-                {
-                    _isScrubbing = false;
-                    e.Use();
-                    return;
-                }
-            }
-
-            // Dragging a trigger marker
-            if (_isDragging && _draggingMarkerWordIndex >= 0)
-            {
-                if (e.type == EventType.MouseDrag)
-                {
-                    float newTime = viewport.XToTime(e.mousePosition.x, audioTrackRect, clipLength);
-                    int idx = FindMarkerIndexByWordIndex(data, _draggingMarkerWordIndex);
-                    if (idx >= 0)
+                    if (e.button == 1)
                     {
-                        Undo.RecordObject(data, "Move Trigger");
-                        UniLyricMarker marker = data.markers[idx];
-                        marker.time = newTime;
-                        data.markers[idx] = marker;
-                        EditorUtility.SetDirty(data);
-                        repaint?.Invoke();
+                        ShowRulerContextMenu(clickedTime, isPlaying, ref startPinTime, ref playheadTime, repaint);
+                        e.Use();
+                        return;
                     }
-                    e.Use();
-                }
-                else if (e.type == EventType.MouseUp)
-                {
-                    Undo.RecordObject(data, "Move Trigger");
-                    data.SortMarkers();
-                    _selectedMarker = FindMarkerIndexByWordIndex(data, _draggingMarkerWordIndex);
-                    EditorUtility.SetDirty(data);
 
-                    _isDragging = false;
-                    _draggingMarkerWordIndex = -1;
-                    repaint?.Invoke();
-                    e.Use();
-                }
-                return;
-            }
-
-            if (!triggerTrackRect.Contains(e.mousePosition))
-                return;
-
-            // Left-click: select/drag existing marker, or add new marker
-            if (e.type == EventType.MouseDown && e.button == 0)
-            {
-                int hit = HitTestMarker(e.mousePosition.x, audioTrackRect, clipLength, data, viewport);
-                if (hit >= 0)
-                {
-                    _selectedMarker = hit;
-                    _draggingMarkerWordIndex = data.markers[hit].wordIndex;
-                    _isDragging = true;
-                }
-                else
-                {
-                    AddMarkerAt(data, viewport.XToTime(e.mousePosition.x, audioTrackRect, clipLength));
-                }
-                repaint?.Invoke();
-                e.Use();
-                return;
-            }
-
-            // Right-click: delete marker
-            if (e.type == EventType.MouseDown && e.button == 1)
-            {
-                int hit = HitTestMarker(e.mousePosition.x, audioTrackRect, clipLength, data, viewport);
-                if (hit >= 0)
-                {
-                    GenericMenu menu = new GenericMenu();
-                    int capturedHit = hit;
-                    menu.AddItem(new GUIContent("Delete Trigger"), false, () =>
+                    if (e.button == 0)
                     {
-                        if (data == null || capturedHit < 0 || capturedHit >= data.markers.Count)
-                            return;
+                        float pinX = viewport.TimeToScreenX(rulerRect, startPinTime);
+                        if (e.alt || Mathf.Abs(mouse.x - pinX) <= 8f)
+                        {
+                            _dragMode = DragMode.MoveStartPin;
+                            startPinTime = clickedTime;
+                            if (!isPlaying)
+                                playheadTime = startPinTime;
+                        }
+                        else
+                        {
+                            _dragMode = DragMode.Scrub;
+                            onScrubPlayhead?.Invoke(clickedTime);
+                        }
 
-                        Undo.RecordObject(data, "Delete Trigger");
-                        data.markers.RemoveAt(capturedHit);
-                        EditorUtility.SetDirty(data);
-
-                        if (_selectedMarker == capturedHit)
-                            _selectedMarker = -1;
-                        else if (_selectedMarker > capturedHit)
-                            _selectedMarker--;
-
+                        e.Use();
                         repaint?.Invoke();
-                    });
-                    menu.ShowAsContext();
-                    e.Use();
+                        return;
+                    }
                 }
+
+                // Audio track: Left-click scrub (clean separation from markers)
+                if (audioRect.Contains(mouse) && e.button == 0)
+                {
+                    GUI.FocusControl(null);
+                    float clickedTime = Mathf.Clamp(viewport.ScreenXToTime(audioRect, mouse.x), 0f, duration);
+                    _dragMode = DragMode.Scrub;
+                    onScrubPlayhead?.Invoke(clickedTime);
+                    e.Use();
+                    repaint?.Invoke();
+                    return;
+                }
+
+                // Trigger track: Select/Move/Resize marker, Add marker on empty space, Right-click delete
+                if (triggerRect.Contains(mouse))
+                {
+                    GUI.FocusControl(null);
+                    int hitIndex = HitTestMarker(triggerRect, mouse, data, viewport, selectedMarkerIndex, out DragMode hitMode);
+
+                    if (e.button == 1 && hitIndex >= 0)
+                    {
+                        selectedMarkerIndex = hitIndex;
+                        ShowMarkerContextMenu(hitIndex, serializedObject, onDeleteMarker, repaint);
+                        e.Use();
+                        return;
+                    }
+
+                    if (e.button == 0)
+                    {
+                        if (hitIndex >= 0)
+                        {
+                            selectedMarkerIndex = hitIndex;
+                            _dragMarkerIndex = hitIndex;
+                            _dragMode = hitMode;
+                            _dragStartMouseTime = viewport.ScreenXToTime(triggerRect, mouse.x);
+
+                            SerializedProperty elem = markersProp.GetArrayElementAtIndex(hitIndex);
+                            _dragOrigStartTime = elem.FindPropertyRelative("startTime").floatValue;
+                            _dragOrigEndTime = elem.FindPropertyRelative("endTime").floatValue;
+                        }
+                        else
+                        {
+                            float clickedTime = Mathf.Clamp(viewport.ScreenXToTime(triggerRect, mouse.x), 0f, duration);
+                            onAddMarkerAtTime?.Invoke(clickedTime);
+                        }
+
+                        e.Use();
+                        repaint?.Invoke();
+                        return;
+                    }
+                }
+            }
+            else if (e.type == EventType.MouseDrag && _dragMode != DragMode.None)
+            {
+                float mouseTime = Mathf.Clamp(viewport.ScreenXToTime(triggerRect, mouse.x), 0f, duration);
+
+                if (_dragMode == DragMode.Scrub)
+                {
+                    onScrubPlayhead?.Invoke(mouseTime);
+                }
+                else if (_dragMode == DragMode.MoveStartPin)
+                {
+                    startPinTime = mouseTime;
+                    if (!isPlaying)
+                        playheadTime = startPinTime;
+                }
+                else if (_dragMarkerIndex >= 0 && _dragMarkerIndex < markersProp.arraySize)
+                {
+                    SerializedProperty elem = markersProp.GetArrayElementAtIndex(_dragMarkerIndex);
+                    SerializedProperty startProp = elem.FindPropertyRelative("startTime");
+                    SerializedProperty endProp = elem.FindPropertyRelative("endTime");
+
+                    // Clamp against adjacent markers so dragging/resizing cannot create overlaps
+                    float minBound = _dragMarkerIndex > 0
+                        ? markersProp.GetArrayElementAtIndex(_dragMarkerIndex - 1).FindPropertyRelative("endTime").floatValue
+                        : 0f;
+                    float maxBound = _dragMarkerIndex + 1 < markersProp.arraySize
+                        ? markersProp.GetArrayElementAtIndex(_dragMarkerIndex + 1).FindPropertyRelative("startTime").floatValue
+                        : duration;
+                    maxBound = Mathf.Max(minBound + MinMarkerDuration, maxBound);
+
+                    if (_dragMode == DragMode.MoveMarker)
+                    {
+                        float delta = mouseTime - _dragStartMouseTime;
+                        float span = Mathf.Min(Mathf.Max(MinMarkerDuration, _dragOrigEndTime - _dragOrigStartTime), maxBound - minBound);
+                        float newStart = Mathf.Clamp(_dragOrigStartTime + delta, minBound, Mathf.Max(minBound, maxBound - span));
+                        startProp.floatValue = newStart;
+                        endProp.floatValue = newStart + span;
+                    }
+                    else if (_dragMode == DragMode.ResizeStart)
+                    {
+                        float maxStart = Mathf.Max(minBound, _dragOrigEndTime - MinMarkerDuration);
+                        startProp.floatValue = Mathf.Clamp(mouseTime, minBound, maxStart);
+                    }
+                    else if (_dragMode == DragMode.ResizeEnd)
+                    {
+                        float minEnd = Mathf.Min(maxBound, _dragOrigStartTime + MinMarkerDuration);
+                        endProp.floatValue = Mathf.Clamp(mouseTime, minEnd, maxBound);
+                    }
+                }
+
+                e.Use();
+                repaint?.Invoke();
+            }
+            else if (e.type == EventType.MouseUp && _dragMode != DragMode.None)
+            {
+                if (_dragMode == DragMode.MoveMarker || _dragMode == DragMode.ResizeStart || _dragMode == DragMode.ResizeEnd)
+                    onSortMarkers?.Invoke();
+
+                _dragMode = DragMode.None;
+                _dragMarkerIndex = -1;
+                e.Use();
+                repaint?.Invoke();
             }
         }
 
         // ══════════════════════════════════════════════════════════════════════
         // HELPERS
         // ══════════════════════════════════════════════════════════════════════
-        private void AddMarkerAt(UniLyricData data, float time)
-        {
-            string[] words = data.Words;
-            int nextWordIdx = FindFirstUnusedWordIndex(data, words.Length);
-
-            if (nextWordIdx < 0)
-            {
-                Debug.LogWarning("[UniLyricSync] All words already have triggers. " +
-                                 "Add more words in 'Set Lyrics' first.");
-                return;
-            }
-
-            Undo.RecordObject(data, "Add Trigger");
-            data.markers.Add(new UniLyricMarker(time, nextWordIdx, words[nextWordIdx]));
-            data.SortMarkers();
-            _selectedMarker = FindMarkerIndexByWordIndex(data, nextWordIdx);
-            EditorUtility.SetDirty(data);
-        }
-
-        private static int FindFirstUnusedWordIndex(UniLyricData data, int wordCount)
-        {
-            for (int w = 0; w < wordCount; w++)
-            {
-                if (FindMarkerIndexByWordIndex(data, w) < 0)
-                    return w;
-            }
-            return -1;
-        }
-
         private static int HitTestMarker(
-            float mouseX,
             Rect trackRect,
-            float clipLength,
+            Vector2 mousePos,
             UniLyricData data,
-            TimelineViewport viewport)
+            TimelineViewport viewport,
+            int selectedMarkerIndex,
+            out DragMode mode)
         {
-            for (int i = 0; i < data.markers.Count; i++)
+            mode = DragMode.None;
+            UniLyricMarker[] markers = data.Markers;
+
+            if (selectedMarkerIndex >= 0 && selectedMarkerIndex < markers.Length)
             {
-                float mx = viewport.TimeToX(data.markers[i].time, trackRect, clipLength);
-                if (Mathf.Abs(mouseX - mx) <= MarkerHitW * 0.5f)
+                if (TryHitTestSingleMarker(trackRect, markers[selectedMarkerIndex], mousePos, viewport, out mode))
+                    return selectedMarkerIndex;
+            }
+
+            for (int i = markers.Length - 1; i >= 0; i--)
+            {
+                if (i == selectedMarkerIndex)
+                    continue;
+
+                if (TryHitTestSingleMarker(trackRect, markers[i], mousePos, viewport, out mode))
                     return i;
             }
+
             return -1;
         }
 
-        private void DrawMarkerLocal(
-            int index,
-            Rect triggerTrackRect,
-            float clipLength,
-            UniLyricData data,
-            TimelineViewport viewport)
+        private static bool TryHitTestSingleMarker(
+            Rect trackRect,
+            UniLyricMarker m,
+            Vector2 mousePos,
+            TimelineViewport viewport,
+            out DragMode mode)
         {
-            UniLyricMarker m = data.markers[index];
-            float localX = viewport.TimeToX(m.time, triggerTrackRect, clipLength) - triggerTrackRect.x;
-            if (localX < -120f || localX > triggerTrackRect.width + 120f)
-                return;
+            mode = DragMode.None;
+            float x0 = viewport.TimeToScreenX(trackRect, m.startTime);
+            float x1 = Mathf.Max(x0 + 6f, viewport.TimeToScreenX(trackRect, m.endTime));
+            float width = x1 - x0;
+            float handleW = Mathf.Min(HandleWidth, width * 0.35f);
 
-            bool selected = index == _selectedMarker;
-            Color barCol = selected ? new Color(1f, 0.85f, 0.2f) : new Color(0.9f, 0.75f, 0.1f);
+            if (mousePos.x < x0 - 2f || mousePos.x > x1 + 2f)
+                return false;
 
-            EditorGUI.DrawRect(
-                new Rect(localX - MarkerWidth * 0.5f, 0f, MarkerWidth, triggerTrackRect.height),
-                barCol);
+            if (mousePos.x <= x0 + handleW)
+                mode = DragMode.ResizeStart;
+            else if (mousePos.x >= x1 - handleW)
+                mode = DragMode.ResizeEnd;
+            else
+                mode = DragMode.MoveMarker;
 
-            float dSize = selected ? 7f : 5f;
-            DrawDiamond(new Vector2(localX, 4f), dSize, barCol);
-
-            if (!string.IsNullOrEmpty(m.word))
-            {
-                float tagW = m.word.Length * 7f + 10f;
-                Rect tagRect = new Rect(localX + 4f, 10f, tagW, 16f);
-
-                EditorGUI.DrawRect(tagRect, selected
-                    ? new Color(0.95f, 0.8f, 0.15f)
-                    : new Color(0.7f, 0.6f, 0.1f));
-
-                GUI.color = new Color(0.1f, 0.08f, 0f);
-                GUI.Label(tagRect, m.word, EditorStyles.miniLabel);
-                GUI.color = Color.white;
-            }
+            return true;
         }
 
-        private static void DrawPlayheadLineLocal(
-            Rect trackRect,
-            float clipLength,
-            TimelineViewport viewport,
-            float playheadTime)
+        private void ShowRulerContextMenu(
+            float clickedTime,
+            bool isPlaying,
+            ref float startPinTime,
+            ref float playheadTime,
+            Action repaint)
         {
-            float localX = viewport.TimeToX(playheadTime, trackRect, clipLength) - trackRect.x;
+            // Capture via callback to mutate window state safely
+            float capturedTime = clickedTime;
+            var menu = new GenericMenu();
+            menu.AddItem(new GUIContent($"Set Start Pin Here ({TimelineViewport.FormatTime(capturedTime)})"), false, () =>
+            {
+                UniLyricEditorState.StartPinTime = capturedTime;
+                OnRulerPinMenuRequested?.Invoke(capturedTime);
+                repaint?.Invoke();
+            });
+            menu.AddItem(new GUIContent("Reset Start Pin to 0:00.00"), false, () =>
+            {
+                UniLyricEditorState.StartPinTime = 0f;
+                OnRulerPinMenuRequested?.Invoke(0f);
+                repaint?.Invoke();
+            });
+            menu.ShowAsContext();
+        }
+
+        public event Action<float> OnRulerPinMenuRequested;
+
+        private static void ShowMarkerContextMenu(
+            int index,
+            SerializedObject serializedObject,
+            Action<int> onDeleteMarker,
+            Action repaint)
+        {
+            var menu = new GenericMenu();
+            menu.AddItem(new GUIContent("Delete Marker"), false, () =>
+            {
+                serializedObject.Update();
+                onDeleteMarker?.Invoke(index);
+                serializedObject.ApplyModifiedProperties();
+                repaint?.Invoke();
+            });
+            menu.ShowAsContext();
+        }
+
+        private static void DrawStartPinLocal(Rect trackRect, TimelineViewport viewport, float startPinTime)
+        {
+            float localX = viewport.TimeToScreenX(trackRect, startPinTime) - trackRect.x;
             if (localX < -2f || localX > trackRect.width + 2f)
                 return;
 
-            EditorGUI.DrawRect(
-                new Rect(localX - 0.75f, 0f, 1.5f, trackRect.height),
-                new Color(1f, 0.4f, 0.15f, 0.9f));
+            EditorGUI.DrawRect(new Rect(localX - 1f, 0f, 2f, trackRect.height), new Color(0.20f, 0.85f, 0.45f, 0.65f));
         }
 
-        private static void DrawDiamond(Vector2 centre, float halfSize, Color col)
+        private static void DrawPlayheadLocal(Rect trackRect, TimelineViewport viewport, float playheadTime)
         {
-            EditorGUI.DrawRect(new Rect(centre.x - halfSize, centre.y - 1f, halfSize * 2f, 2f), col);
-            EditorGUI.DrawRect(new Rect(centre.x - 1f, centre.y - halfSize, 2f, halfSize * 2f), col);
+            float localX = viewport.TimeToScreenX(trackRect, playheadTime) - trackRect.x;
+            if (localX < -2f || localX > trackRect.width + 2f)
+                return;
+
+            EditorGUI.DrawRect(new Rect(localX - 0.75f, 0f, 1.5f, trackRect.height), new Color(1f, 0.40f, 0.18f, 0.95f));
         }
 
         private void EnsureStyles()
         {
-            if (_trackLabelStyle != null) return;
-            _trackLabelStyle = new GUIStyle(EditorStyles.miniLabel)
+            if (_trackLabelStyle == null)
             {
-                normal = { textColor = new Color(0.75f, 0.75f, 0.75f) },
-                fontStyle = FontStyle.Bold,
-                fontSize = 10
-            };
+                _trackLabelStyle = new GUIStyle(EditorStyles.miniLabel)
+                {
+                    normal = { textColor = new Color(0.78f, 0.78f, 0.78f) },
+                    fontStyle = FontStyle.Bold,
+                    fontSize = 10,
+                    clipping = TextClipping.Clip
+                };
+            }
+
+            if (_clippedMiniLabel == null)
+            {
+                _clippedMiniLabel = new GUIStyle(EditorStyles.miniLabel)
+                {
+                    clipping = TextClipping.Clip
+                };
+            }
+
+            if (_markerLabelStyle == null)
+            {
+                _markerLabelStyle = new GUIStyle(EditorStyles.miniBoldLabel)
+                {
+                    alignment = TextAnchor.MiddleLeft,
+                    clipping = TextClipping.Clip,
+                    normal = { textColor = Color.white }
+                };
+            }
         }
     }
 }

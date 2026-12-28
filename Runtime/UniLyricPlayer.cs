@@ -4,362 +4,304 @@ using UnityEngine;
 
 namespace UniLyricSync
 {
+    /// <summary>
+    /// Layer 3 Runtime player. Plays a <see cref="UniLyricData"/> asset through an <see cref="AudioSource"/>
+    /// and highlights words smoothly on a <see cref="TMP_Text"/> component.
+    /// Zero references to UnityEditor; safe for Windows, Android, and iOS builds.
+    /// </summary>
     [AddComponentMenu("UniLyricSync/Lyric Player")]
+    [DisallowMultipleComponent]
     [RequireComponent(typeof(AudioSource))]
-    public class UniLyricPlayer : MonoBehaviour
+    public sealed class UniLyricPlayer : MonoBehaviour
     {
-        private const float ColorSnapEpsilonSqr = 0.00001f;
-
-        // ── Inspector ─────────────────────────────────────────────────────────
         [Header("Data")]
-        public UniLyricData data;
-        public TMP_Text tmpText;
+        [SerializeField] private UniLyricData data;
+        [SerializeField] private TMP_Text tmpText;
+        [SerializeField] private AudioSource audioSource;
 
         [Header("Playback")]
-        public bool playOnStart = true;
-        public bool loop = false;
+        [SerializeField] private bool playOnStart = true;
+        [SerializeField] private bool loop = false;
 
-        [Header("Advanced")]
-        [Tooltip("Disable to drive TMP vertex colours yourself via OnWordHighlighted.")]
-        public bool useBuiltInEffect = true;
+        /// <summary>Invoked when the active word changes to a valid marker index.</summary>
+        public event Action<int, UniLyricMarker> OnWordHighlighted;
 
-        // ── Events ────────────────────────────────────────────────────────────
-        public event Action<int, string> OnWordHighlighted;
+        /// <summary>Invoked once when the track finishes playing.</summary>
         public event Action OnPlaybackComplete;
 
-        // ── Public read-only ──────────────────────────────────────────────────
-        public bool IsPlaying => _audioSource != null && _audioSource.isPlaying;
-        public int CurrentWordIndex => _currentWordIndex;
-        public float CurrentTime => _audioSource != null && _audioSource.clip != null
-                                        ? (float)_audioSource.timeSamples
-                                          / Mathf.Max(1, _audioSource.clip.frequency)
-                                        : 0f;
-
-        // ── Private ───────────────────────────────────────────────────────────
-        private AudioSource _audioSource;
+        private Color32[] _wordColors = Array.Empty<Color32>();
+        private int[] _charToMarkerMap = Array.Empty<int>();
         private int _currentWordIndex = -1;
-        private int _nextMarkerIndex = 0;
-        private bool _finished = false;
-        private bool _endMarkerTriggered = false;
-        private bool _colorsSettled = true;
+        private float _currentTime;
+        private float _trackDuration;
+        private bool _isPlaying;
+        private bool _isPaused;
+        private bool _isAppPaused;
+        private bool _hasCompleted;
+        private bool _isBound;
 
-        // Per-word current colours (lerp state)
-        private Color[] _currentColors;
+        public UniLyricData Data => data;
+        public TMP_Text TmpText => tmpText;
+        public AudioSource AudioSource => audioSource;
+        public bool Loop { get => loop; set => loop = value; }
+        public bool IsPlaying => _isPlaying && !_isPaused;
+        public bool IsPaused => _isPlaying && _isPaused;
+        public float CurrentTime => _currentTime;
+        public float Duration => _trackDuration;
+        public int CurrentWordIndex => _currentWordIndex;
 
-        // _charToWordIndex[i] = which word index character i belongs to (-1 = space/newline)
-        private int[] _charToWordIndex;
+        private void Awake()
+        {
+            if (audioSource == null)
+                audioSource = GetComponent<AudioSource>();
 
-        // ── Unity ─────────────────────────────────────────────────────────────
-        private void Awake() => _audioSource = GetComponent<AudioSource>();
+            BindData();
+        }
 
         private void Start()
         {
-            if (playOnStart) Play();
+            if (playOnStart && data != null)
+                Play();
         }
 
         private void Update()
         {
-            if (data == null || tmpText == null) return;
-
-            bool isPlaying = IsPlaying;
-            if (!isPlaying && _colorsSettled && (_finished || _currentWordIndex < 0))
+            if (!_isPlaying || _isPaused || _isAppPaused || data == null)
                 return;
 
-            // End marker check (runs BEFORE end-of-clip so it wins over loop)
-            if (!_endMarkerTriggered && isPlaying && data.endMarkerTime > 0f
-                && CurrentTime >= data.endMarkerTime)
+            AudioClip clip = data.AudioClip;
+            bool clipEnded = false;
+
+            if (clip != null && audioSource != null)
             {
-                _endMarkerTriggered = true;
-                _currentWordIndex = -2; // fade all words to doneColor
-                _colorsSettled = false;
-
-                _audioSource.Stop();
-
-                _finished = true;
-                OnPlaybackComplete?.Invoke();
-                if (loop)
+                if (audioSource.isPlaying)
                 {
-                    Play();
-                    return;
+                    _currentTime = clip.frequency > 0
+                        ? audioSource.timeSamples / (float)clip.frequency
+                        : audioSource.time;
                 }
-                if (useBuiltInEffect) ApplyVertexColors();
-                return;
-            }
-
-            // Natural end-of-clip detection
-            if (!_finished && !isPlaying && _audioSource.clip != null
-                && _audioSource.timeSamples == 0 && _currentWordIndex >= 0)
-            {
-                _finished = true;
-                OnPlaybackComplete?.Invoke();
-                if (loop)
+                else
                 {
-                    Play();
-                    return;
+                    _currentTime = _trackDuration;
+                    clipEnded = true;
+                }
+            }
+            else
+            {
+                _currentTime += Time.deltaTime;
+                if (_trackDuration > 0f && _currentTime >= _trackDuration)
+                {
+                    _currentTime = _trackDuration;
+                    clipEnded = true;
                 }
             }
 
-            if (isPlaying)
-                AdvanceMarkers();
+            EvaluateAtTime(_currentTime);
 
-            if (useBuiltInEffect && !_colorsSettled)
-                ApplyVertexColors();
+            if (clipEnded)
+                CompletePlayback();
         }
 
-        // ── Public API ────────────────────────────────────────────────────────
+        private void OnApplicationPause(bool pauseStatus)
+        {
+            _isAppPaused = pauseStatus;
+        }
+
+        /// <summary>
+        /// Assigns a new <see cref="UniLyricData"/> asset and resets playback state.
+        /// </summary>
+        public void SetData(UniLyricData newData)
+        {
+            Stop();
+            data = newData;
+            _isBound = false;
+            BindData();
+        }
+
+        /// <summary>
+        /// Assigns a new <see cref="TMP_Text"/> target and binds the current track to it.
+        /// </summary>
+        public void SetTargetText(TMP_Text text)
+        {
+            tmpText = text;
+            _isBound = false;
+            BindData();
+        }
+
+        /// <summary>
+        /// Starts playback from the beginning of the track.
+        /// </summary>
         public void Play()
         {
             if (data == null)
-            { Debug.LogWarning("[UniLyricPlayer] No UniLyricData assigned.", this); return; }
-            if (data.audioClip == null)
-            { Debug.LogWarning("[UniLyricPlayer] UniLyricData has no AudioClip.", this); return; }
-            if (tmpText == null)
-            { Debug.LogWarning("[UniLyricPlayer] No TMP_Text assigned.", this); return; }
+            {
+                Debug.LogWarning("[UniLyricPlayer] No UniLyricData assigned.", this);
+                return;
+            }
 
-            data.ValidateAndNormalize();
+            if (!_isBound)
+                BindData();
 
-            tmpText.text = data.lyricsText;
-            tmpText.ForceMeshUpdate();
-
-            BuildCharToWordMap();
-            InitColorArrays();
-
+            _currentTime = 0f;
             _currentWordIndex = -1;
-            _nextMarkerIndex = 0;
-            _finished = false;
-            _endMarkerTriggered = false;
-            _colorsSettled = false;
+            _hasCompleted = false;
+            _isPaused = false;
+            _isPlaying = true;
 
-            if (useBuiltInEffect)
-                ApplyVertexColors();
+            if (audioSource != null && data.AudioClip != null)
+            {
+                audioSource.clip = data.AudioClip;
+                audioSource.loop = false;
+                audioSource.time = 0f;
+                audioSource.Play();
+            }
 
-            _audioSource.clip = data.audioClip;
-            _audioSource.loop = false;
-            _audioSource.Play();
-        }
-
-        public void Stop()
-        {
-            _audioSource?.Stop();
-            _currentWordIndex = -1;
-            _nextMarkerIndex = 0;
-            _finished = false;
-            _endMarkerTriggered = false;
-            _colorsSettled = true;
-            ResetAllColors();
+            EvaluateAtTime(0f);
         }
 
         public void Pause()
         {
-            if (_audioSource == null) return;
-            if (_audioSource.isPlaying) _audioSource.Pause();
-            else _audioSource.UnPause();
+            if (!_isPlaying || _isPaused)
+                return;
+
+            _isPaused = true;
+            if (audioSource != null && audioSource.isPlaying)
+                audioSource.Pause();
         }
 
-        public void SeekTo(float seconds)
+        public void Resume()
         {
-            if (data?.audioClip == null) return;
-            seconds = Mathf.Clamp(seconds, 0f, data.audioClip.length);
-            _audioSource.timeSamples = Mathf.RoundToInt(seconds * data.audioClip.frequency);
+            if (!_isPlaying || !_isPaused)
+                return;
 
-            _nextMarkerIndex = 0;
-            _currentWordIndex = data.GetActiveWordIndex(seconds);
-            _colorsSettled = false;
-            _endMarkerTriggered = data.endMarkerTime > 0f && seconds >= data.endMarkerTime;
+            _isPaused = false;
+            if (audioSource != null && data != null && data.AudioClip != null)
+                audioSource.UnPause();
+        }
 
-            for (int i = 0; i < data.markers.Count; i++)
+        public void Stop()
+        {
+            _isPlaying = false;
+            _isPaused = false;
+            _currentTime = 0f;
+            _currentWordIndex = -1;
+            _hasCompleted = false;
+
+            if (audioSource != null && audioSource.isPlaying)
+                audioSource.Stop();
+
+            if (data != null && _isBound)
+                EvaluateAtTime(0f, fireEvents: false);
+        }
+
+        /// <summary>
+        /// Seeks playback and highlight state to <paramref name="timeSeconds"/>.
+        /// </summary>
+        public void Seek(float timeSeconds)
+        {
+            if (data == null)
+                return;
+
+            if (!_isBound)
+                BindData();
+
+            float clamped = Mathf.Max(0f, timeSeconds);
+            if (_trackDuration > 0f && clamped > _trackDuration)
+                clamped = _trackDuration;
+
+            _currentTime = clamped;
+            _hasCompleted = false;
+
+            if (audioSource != null && data.AudioClip != null)
             {
-                if (data.markers[i].time <= seconds) _nextMarkerIndex = i + 1;
-                else break;
+                audioSource.clip = data.AudioClip;
+                int maxSamples = Mathf.Max(0, data.AudioClip.samples - 1);
+                int targetSample = Mathf.Clamp(Mathf.RoundToInt(clamped * data.AudioClip.frequency), 0, maxSamples);
+                audioSource.timeSamples = targetSample;
+            }
+
+            EvaluateAtTime(clamped);
+        }
+
+        /// <summary>
+        /// Deterministically evaluates highlight colours and word events at <paramref name="timeSeconds"/>.
+        /// Can be called directly in tests without audio hardware.
+        /// </summary>
+        public void EvaluateAtTime(float timeSeconds, bool fireEvents = true)
+        {
+            if (data == null)
+                return;
+
+            if (!_isBound)
+                BindData();
+
+            _currentTime = timeSeconds;
+
+            UniLyricMarker[] markers = data.Markers;
+            EnsureWordColorBuffer(markers.Length);
+
+            UniLyricEvaluator.EvaluateAllWordColors(data, timeSeconds, _wordColors, out int activeIndex);
+
+            if (tmpText != null)
+                UniLyricEvaluator.ApplyColorsToTMP(tmpText, data.DefaultColor, _wordColors, _charToMarkerMap);
+
+            if (fireEvents && activeIndex != _currentWordIndex)
+            {
+                _currentWordIndex = activeIndex;
+                if (activeIndex >= 0 && activeIndex < markers.Length)
+                    OnWordHighlighted?.Invoke(activeIndex, markers[activeIndex]);
             }
         }
 
-        // ── Internal ──────────────────────────────────────────────────────────
-        private void AdvanceMarkers()
+        /// <summary>
+        /// Binds the current track's lyrics and lookup buffers to <see cref="tmpText"/>.
+        /// </summary>
+        public void BindData()
         {
-            float t = CurrentTime;
-            string[] words = data.Words;
-            while (_nextMarkerIndex < data.markers.Count
-                   && data.markers[_nextMarkerIndex].time <= t)
+            if (data == null)
             {
-                UniLyricMarker m = data.markers[_nextMarkerIndex];
-                _currentWordIndex = m.wordIndex;
-                _colorsSettled = false;
-
-                string word = !string.IsNullOrEmpty(m.word)
-                    ? m.word
-                    : (m.wordIndex >= 0 && m.wordIndex < words.Length ? words[m.wordIndex] : string.Empty);
-
-                OnWordHighlighted?.Invoke(m.wordIndex, word);
-                _nextMarkerIndex++;
+                _wordColors = Array.Empty<Color32>();
+                _charToMarkerMap = Array.Empty<int>();
+                _trackDuration = 0f;
+                _isBound = false;
+                return;
             }
+
+            data.MigrateIfNeeded();
+            _trackDuration = UniLyricEvaluator.GetTrackDuration(data);
+
+            UniLyricMarker[] markers = data.Markers;
+            EnsureWordColorBuffer(markers.Length);
+            UniLyricEvaluator.BuildCharToMarkerMap(data, ref _charToMarkerMap);
+
+            if (tmpText != null)
+            {
+                tmpText.text = data.LyricsText;
+                tmpText.ForceMeshUpdate(true, true);
+            }
+
+            _isBound = true;
+            EvaluateAtTime(_currentTime, fireEvents: false);
         }
 
-        private void InitColorArrays()
+        private void EnsureWordColorBuffer(int count)
         {
-            if (data == null) return;
-            int n = data.Words.Length;
-            if (_currentColors == null || _currentColors.Length != n)
-                _currentColors = new Color[n];
-            for (int i = 0; i < n; i++)
-                _currentColors[i] = data.defaultColor;
+            if (_wordColors == null || _wordColors.Length < count)
+                _wordColors = count > 0 ? new Color32[count] : Array.Empty<Color32>();
         }
 
-        private void BuildCharToWordMap()
+        private void CompletePlayback()
         {
-            TMP_TextInfo ti = tmpText.textInfo;
-            int totalChars = ti.characterCount;
-
-            if (_charToWordIndex == null || _charToWordIndex.Length != totalChars)
-                _charToWordIndex = new int[totalChars];
-
-            for (int i = 0; i < totalChars; i++)
-                _charToWordIndex[i] = -1;
-
-            string[] words = data.Words;
-            if (words.Length == 0) return;
-
-            int wordIdx = 0;
-            int charsInWord = 0;
-
-            for (int ci = 0; ci < totalChars; ci++)
+            _isPlaying = false;
+            _isPaused = false;
+            if (!_hasCompleted)
             {
-                TMP_CharacterInfo ch = ti.characterInfo[ci];
-
-                if (!ch.isVisible)
-                {
-                    if (charsInWord > 0)
-                    {
-                        wordIdx++;
-                        charsInWord = 0;
-                        if (wordIdx >= words.Length) break;
-                    }
-                    continue;
-                }
-
-                if (wordIdx >= words.Length) break;
-
-                _charToWordIndex[ci] = wordIdx;
-                charsInWord++;
-
-                if (charsInWord >= words[wordIdx].Length)
-                {
-                    wordIdx++;
-                    charsInWord = 0;
-                    if (wordIdx >= words.Length) break;
-                }
+                _hasCompleted = true;
+                OnPlaybackComplete?.Invoke();
             }
 
-            if (wordIdx < words.Length)
-                Debug.LogWarning(
-                    $"[UniLyricPlayer] BuildCharToWordMap: only mapped {wordIdx}/{words.Length} words. " +
-                    "Check that tmpText.text matches data.lyricsText exactly.");
-        }
-
-        private void ApplyVertexColors()
-        {
-            TMP_TextInfo textInfo = tmpText.textInfo;
-            if (textInfo == null || textInfo.characterCount == 0) return;
-            if (_currentColors == null || _charToWordIndex == null) return;
-
-            float s = Mathf.Clamp01(data.transitionSmoothness);
-            bool instantSnap = s <= 0.0001f;
-            float lerpT = instantSnap ? 1f : 1f - Mathf.Pow(s, Time.deltaTime * 60f);
-
-            string[] words = data.Words;
-            int wordCount = Mathf.Min(words.Length, _currentColors.Length);
-            bool allSettled = true;
-
-            for (int w = 0; w < wordCount; w++)
-            {
-                Color target;
-                if (_currentWordIndex == -2)
-                    target = data.doneColor;
-                else if (w == _currentWordIndex)
-                    target = data.highlightColor;
-                else if (w < _currentWordIndex)
-                    target = data.doneColor;
-                else
-                    target = data.defaultColor;
-
-                if (instantSnap)
-                {
-                    _currentColors[w] = target;
-                }
-                else
-                {
-                    Color next = Color.Lerp(_currentColors[w], target, lerpT);
-                    if (ColorDiffSqr(next, target) <= ColorSnapEpsilonSqr)
-                    {
-                        _currentColors[w] = target;
-                    }
-                    else
-                    {
-                        _currentColors[w] = next;
-                        allSettled = false;
-                    }
-                }
-            }
-
-            bool colorsDirty = false;
-            int totalChars = textInfo.characterCount;
-            int mapLen = _charToWordIndex.Length;
-
-            for (int ci = 0; ci < totalChars; ci++)
-            {
-                TMP_CharacterInfo ch = textInfo.characterInfo[ci];
-                if (!ch.isVisible) continue;
-
-                int wIdx = ci < mapLen ? _charToWordIndex[ci] : -1;
-                if (wIdx < 0 || wIdx >= wordCount) continue;
-
-                int mi = ch.materialReferenceIndex;
-                int vi = ch.vertexIndex;
-                Color32[] cols = textInfo.meshInfo[mi].colors32;
-                if (vi + 3 >= cols.Length) continue;
-
-                Color32 c32 = _currentColors[wIdx];
-                cols[vi] = c32;
-                cols[vi + 1] = c32;
-                cols[vi + 2] = c32;
-                cols[vi + 3] = c32;
-                colorsDirty = true;
-            }
-
-            if (colorsDirty)
-                tmpText.UpdateVertexData(TMP_VertexDataUpdateFlags.Colors32);
-
-            _colorsSettled = allSettled;
-        }
-
-        private static float ColorDiffSqr(Color a, Color b)
-        {
-            float dr = a.r - b.r;
-            float dg = a.g - b.g;
-            float db = a.b - b.b;
-            float da = a.a - b.a;
-            return dr * dr + dg * dg + db * db + da * da;
-        }
-
-        private void ResetAllColors()
-        {
-            if (tmpText == null || data == null) return;
-            tmpText.ForceMeshUpdate();
-            TMP_TextInfo ti = tmpText.textInfo;
-
-            Color32 def = data.defaultColor;
-            for (int mi = 0; mi < ti.materialCount; mi++)
-            {
-                Color32[] cols = ti.meshInfo[mi].colors32;
-                for (int i = 0; i < cols.Length; i++) cols[i] = def;
-            }
-            tmpText.UpdateVertexData(TMP_VertexDataUpdateFlags.Colors32);
-
-            if (_currentColors != null)
-            {
-                for (int i = 0; i < _currentColors.Length; i++)
-                    _currentColors[i] = data.defaultColor;
-            }
+            if (loop)
+                Play();
         }
     }
 }

@@ -12,72 +12,98 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d1bcd42b44c21dd4785886b9efb54011, type: 3}
   m_Name: Sample5
   m_EditorClassIdentifier: UniLyricSync.Runtime::UniLyricSync.UniLyricData
+  schemaVersion: 2
   audioClip: {fileID: 8300000, guid: d85eeabf2a4470146ba0e91b80ad64f5, type: 3}
   lyricsText: "UniLyricSync lets you place triggers on a timeline and highlight each
     word \r\nas the audio plays in your Unity game"
   markers:
-  - time: 0.014806796
-    wordIndex: 0
-    word: UniLyricSync
-  - time: 0.7551466
-    wordIndex: 1
-    word: lets
-  - time: 0.90913737
-    wordIndex: 2
-    word: you
-  - time: 1.0275917
-    wordIndex: 3
-    word: place
-  - time: 1.252655
-    wordIndex: 4
-    word: triggers
-  - time: 1.5191774
-    wordIndex: 5
-    word: on
-  - time: 1.6376318
-    wordIndex: 6
-    word: a
-  - time: 1.7501633
-    wordIndex: 7
-    word: timeline
-  - time: 2.1114492
-    wordIndex: 8
-    word: and
-  - time: 2.4253533
-    wordIndex: 9
-    word: highlight
-  - time: 2.5852668
-    wordIndex: 10
-    word: each
-  - time: 2.7984846
-    wordIndex: 11
-    word: word
-  - time: 2.9192376
-    wordIndex: 12
-    word: as
-  - time: 3.1242342
-    wordIndex: 13
-    word: the
-  - time: 3.3729887
-    wordIndex: 14
-    word: audio
-  - time: 3.7461195
-    wordIndex: 15
-    word: plays
-  - time: 4.539764
-    wordIndex: 16
-    word: in
-  - time: 4.693754
-    wordIndex: 17
-    word: your
-  - time: 4.829977
-    wordIndex: 18
-    word: Unity
-  - time: 4.930663
-    wordIndex: 19
-    word: game
-  highlightColor: {r: 1, g: 1, b: 1, a: 1}
-  defaultColor: {r: 0.55, g: 0.55, b: 0.55, a: 1}
-  doneColor: {r: 0.35, g: 0.35, b: 0.35, a: 1}
-  transitionSmoothness: 0.08
-  endMarkerTime: 5.297872
+  - startTime: 0.014806796
+    endTime: 0.7551466
+    charStart: 0
+    charLength: 12
+  - startTime: 0.7551466
+    endTime: 0.90913737
+    charStart: 13
+    charLength: 4
+  - startTime: 0.90913737
+    endTime: 1.0275917
+    charStart: 18
+    charLength: 3
+  - startTime: 1.0275917
+    endTime: 1.252655
+    charStart: 22
+    charLength: 5
+  - startTime: 1.252655
+    endTime: 1.5191774
+    charStart: 28
+    charLength: 8
+  - startTime: 1.5191774
+    endTime: 1.6376318
+    charStart: 37
+    charLength: 2
+  - startTime: 1.6376318
+    endTime: 1.7501633
+    charStart: 40
+    charLength: 1
+  - startTime: 1.7501633
+    endTime: 2.1114492
+    charStart: 42
+    charLength: 8
+  - startTime: 2.1114492
+    endTime: 2.4253533
+    charStart: 51
+    charLength: 3
+  - startTime: 2.4253533
+    endTime: 2.5852668
+    charStart: 55
+    charLength: 9
+  - startTime: 2.5852668
+    endTime: 2.7984846
+    charStart: 65
+    charLength: 4
+  - startTime: 2.7984846
+    endTime: 2.9192376
+    charStart: 70
+    charLength: 4
+  - startTime: 2.9192376
+    endTime: 3.1242342
+    charStart: 77
+    charLength: 2
+  - startTime: 3.1242342
+    endTime: 3.3729887
+    charStart: 80
+    charLength: 3
+  - startTime: 3.3729887
+    endTime: 3.7461195
+    charStart: 84
+    charLength: 5
+  - startTime: 3.7461195
+    endTime: 4.539764
+    charStart: 90
+    charLength: 5
+  - startTime: 4.539764
+    endTime: 4.693754
+    charStart: 96
+    charLength: 2
+  - startTime: 4.693754
+    endTime: 4.829977
+    charStart: 99
+    charLength: 4
+  - startTime: 4.829977
+    endTime: 4.930663
+    charStart: 104
+    charLength: 5
+  - startTime: 4.930663
+    endTime: 5.297872
+    charStart: 110
+    charLength: 4
+  defaultColor:
+    serializedVersion: 2
+    rgba: 4287401100
+  highlightColor:
+    serializedVersion: 2
+    rgba: 4294967295
+  doneColor:
+    serializedVersion: 2
+    rgba: 4284111450
+  transitionDuration: 0.08

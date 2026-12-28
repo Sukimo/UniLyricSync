@@ -1,41 +1,52 @@
 // Editor-only. Will NOT be included in player builds.
 using System;
+using System.Collections.Generic;
 using UnityEditor;
 using UnityEngine;
 
 namespace UniLyricSync.Editor
 {
     /// <summary>
-    /// Main Editor Window for UniLyricSync.
+    /// Layer 1 Editor authoring window for <see cref="UniLyricData"/>.
     /// Open via: Window → UniLyricSync
     ///
     /// Thin orchestrator delegating viewport math, audio preview, tracks, and lyric preview
-    /// to dedicated Editor helper classes.
+    /// to dedicated Editor helper classes. All writes flow through <see cref="SerializedObject"/>.
     /// </summary>
-    public class UniLyricSyncWindow : EditorWindow
+    public sealed class UniLyricSyncWindow : EditorWindow
     {
-        private const string LastDataGuidPrefKey = "UniLyricSync_LastDataGuid";
+        private const float MinMarkerDuration = 0.02f;
         private const double RepaintInterval = 1.0 / 60.0;
 
-        private const float ToolbarHeight = 34f;
-        private const float RulerHeight = 22f;
-        private const float AudioTrackHeight = 68f;
-        private const float TriggerTrackHeight = 48f;
-        private const float PreviewMinHeight = 70f;
-        private const float InspectorHeight = 36f;
-        private const float LabelWidth = 90f;
+        private UniLyricData _data;
+        private SerializedObject _serializedObject;
+        private SerializedProperty _audioClipProp;
+        private SerializedProperty _lyricsProp;
+        private SerializedProperty _markersProp;
+        private SerializedProperty _defaultColorProp;
+        private SerializedProperty _highlightColorProp;
+        private SerializedProperty _doneColorProp;
+        private SerializedProperty _transitionDurationProp;
 
-        [SerializeField] private UniLyricData _data;
-        [SerializeField] private TimelineViewport _viewport = new TimelineViewport();
-        [SerializeField] private TimelineTracksView _tracksView = new TimelineTracksView();
-        [SerializeField] private bool _showLyricsPopup;
-        [SerializeField] private string _lyricsEditBuffer = "";
-
-        private readonly EditorAudioPreview _audioPreview = new EditorAudioPreview();
+        private readonly TimelineViewport _viewport = new TimelineViewport();
+        private readonly TimelineTracksView _tracksView = new TimelineTracksView();
         private readonly LyricPreviewView _previewView = new LyricPreviewView();
+        private readonly List<UniLyricValidationIssue> _validationIssues = new List<UniLyricValidationIssue>();
+        private readonly List<(int start, int length)> _wordSpansBuffer = new List<(int start, int length)>();
 
+        private float _playheadTime;
+        private float _startPinTime;
+        private int _selectedMarkerIndex = -1;
+
+        private bool _isPlaying;
+        private double _lastUpdateTime;
         private double _lastRepaintTime;
+        private double _playStartWallTime;
+        private float _playStartTrackTime;
         private bool _isBakeScheduled;
+
+        private Vector2 _lyricsScroll;
+        private Vector2 _inspectorScroll;
 
         // ── Menu item & entry points ──────────────────────────────────────────
         [MenuItem("Window/UniLyricSync")]
@@ -48,63 +59,159 @@ namespace UniLyricSync.Editor
         {
             var win = GetWindow<UniLyricSyncWindow>();
             ConfigureWindow(win);
-            win._data = data;
-            win._tracksView.ResetInteraction();
-            win.SaveLastDataGuid();
-            win._audioPreview.Stop();
-            win.Repaint();
+            win.SetData(data);
+            win.Show();
         }
 
         private static void ConfigureWindow(UniLyricSyncWindow win)
         {
             win.titleContent = new GUIContent("UniLyricSync");
-            win.minSize = new Vector2(600f, 460f);
+            win.minSize = new Vector2(680f, 480f);
         }
 
         // ── Unity lifecycle ───────────────────────────────────────────────────
         private void OnEnable()
         {
-            EditorApplication.update += OnEditorUpdate;
-            Undo.undoRedoPerformed += OnUndoRedo;
+            _viewport.Zoom = UniLyricEditorState.Zoom;
+            _viewport.ScrollX = UniLyricEditorState.ScrollX;
+            _startPinTime = Mathf.Max(0f, UniLyricEditorState.StartPinTime);
+            _playheadTime = _startPinTime;
+            _selectedMarkerIndex = UniLyricEditorState.SelectedMarkerIndex;
+
+            _tracksView.OnRulerPinMenuRequested += HandlePinMenuRequested;
 
             if (_data == null)
             {
-                string guid = EditorPrefs.GetString(LastDataGuidPrefKey, "");
+                string guid = UniLyricEditorState.LastDataGuid;
                 if (!string.IsNullOrEmpty(guid))
                 {
                     string path = AssetDatabase.GUIDToAssetPath(guid);
                     if (!string.IsNullOrEmpty(path))
-                        _data = AssetDatabase.LoadAssetAtPath<UniLyricData>(path);
+                        SetData(AssetDatabase.LoadAssetAtPath<UniLyricData>(path));
                 }
             }
+
+            EditorApplication.update += OnEditorUpdate;
+            Undo.undoRedoPerformed += OnUndoRedo;
         }
 
         private void OnDisable()
         {
+            StopPreview();
+            _isBakeScheduled = false;
+
+            UniLyricEditorState.Zoom = _viewport.Zoom;
+            UniLyricEditorState.ScrollX = _viewport.ScrollX;
+            UniLyricEditorState.StartPinTime = _startPinTime;
+            UniLyricEditorState.SelectedMarkerIndex = _selectedMarkerIndex;
+
+            _tracksView.OnRulerPinMenuRequested -= HandlePinMenuRequested;
             EditorApplication.update -= OnEditorUpdate;
             Undo.undoRedoPerformed -= OnUndoRedo;
-            _audioPreview.Stop();
-            _isBakeScheduled = false;
+        }
+
+        private void SetData(UniLyricData data)
+        {
+            if (_data == data && _serializedObject != null)
+                return;
+
+            StopPreview();
+            _tracksView.ResetInteraction();
+            _data = data;
+            _selectedMarkerIndex = -1;
+            _startPinTime = 0f;
+            _playheadTime = 0f;
+
+            if (_data != null)
+            {
+                string path = AssetDatabase.GetAssetPath(_data);
+                UniLyricEditorState.LastDataGuid = string.IsNullOrEmpty(path)
+                    ? string.Empty
+                    : AssetDatabase.AssetPathToGUID(path);
+
+                _serializedObject = new SerializedObject(_data);
+                _audioClipProp = _serializedObject.FindProperty("audioClip");
+                _lyricsProp = _serializedObject.FindProperty("lyricsText");
+                _markersProp = _serializedObject.FindProperty("markers");
+                _defaultColorProp = _serializedObject.FindProperty("defaultColor");
+                _highlightColorProp = _serializedObject.FindProperty("highlightColor");
+                _doneColorProp = _serializedObject.FindProperty("doneColor");
+                _transitionDurationProp = _serializedObject.FindProperty("transitionDuration");
+
+                if (_data.AudioClip != null)
+                    ScheduleWaveformBake();
+            }
+            else
+            {
+                UniLyricEditorState.LastDataGuid = string.Empty;
+                _serializedObject = null;
+                _audioClipProp = null;
+                _lyricsProp = null;
+                _markersProp = null;
+                _defaultColorProp = null;
+                _highlightColorProp = null;
+                _doneColorProp = null;
+                _transitionDurationProp = null;
+            }
+
+            Repaint();
         }
 
         private void OnUndoRedo()
         {
-            _tracksView.ClampSelection(_data);
-            Repaint();
+            if (_serializedObject != null)
+            {
+                _serializedObject.Update();
+                ClampSelectedMarker();
+                Repaint();
+            }
         }
 
         private void OnEditorUpdate()
         {
-            if (!_audioPreview.IsPlaying)
-                return;
-
-            AudioClip clip = _data != null ? _data.audioClip : null;
-            bool changed = _audioPreview.Tick(clip);
-            if (!changed)
+            if (!_isPlaying || _data == null)
                 return;
 
             double now = EditorApplication.timeSinceStartup;
-            if (!_audioPreview.IsPlaying || now - _lastRepaintTime >= RepaintInterval)
+            float dt = (float)(now - _lastUpdateTime);
+            _lastUpdateTime = now;
+
+            float duration = GetTimelineDuration();
+            AudioClip clip = _data.AudioClip;
+
+            if (clip != null && EditorAudioPreview.IsAvailable)
+            {
+                if (EditorAudioPreview.IsPlaying())
+                {
+                    float pos = EditorAudioPreview.GetPositionSeconds();
+                    float wallPos = _playStartTrackTime + (float)(now - _playStartWallTime);
+                    if (duration > 0f && (pos >= duration || wallPos >= duration))
+                    {
+                        _playheadTime = duration;
+                        StopPreview();
+                    }
+                    else
+                    {
+                        _playheadTime = Mathf.Clamp(pos, 0f, duration);
+                    }
+                }
+                else
+                {
+                    _playheadTime = duration;
+                    StopPreview();
+                }
+            }
+            else
+            {
+                _playheadTime += Mathf.Max(0f, dt);
+                if (duration > 0f && _playheadTime >= duration)
+                {
+                    _playheadTime = duration;
+                    StopPreview();
+                }
+            }
+
+            if (!_isPlaying || now - _lastRepaintTime >= RepaintInterval)
             {
                 _lastRepaintTime = now;
                 Repaint();
@@ -113,80 +220,45 @@ namespace UniLyricSync.Editor
 
         private void OnGUI()
         {
-            if (_data == null)
+            if (_data == null || _serializedObject == null)
             {
                 DrawWelcome();
                 return;
             }
 
-            float y = 0f;
-            float w = position.width;
+            _serializedObject.Update();
+            ClampSelectedMarker();
 
-            DrawToolbar(new Rect(0f, y, w, ToolbarHeight));
-            if (_data == null)
-            {
-                Repaint();
-                return;
-            }
-            y += ToolbarHeight;
+            DrawToolbar();
 
-            if (Event.current.type == EventType.Repaint)
-                EditorGUI.DrawRect(new Rect(0f, y, w, 0.5f), new Color(0f, 0f, 0f, 0.4f));
-            y += 1f;
+            if (!string.IsNullOrEmpty(EditorAudioPreview.ErrorMessage))
+                EditorGUILayout.HelpBox(EditorAudioPreview.ErrorMessage, MessageType.Warning);
 
-            float trackW = Mathf.Max(0f, w - LabelWidth);
-
-            Rect rulerRect = new Rect(LabelWidth, y, trackW, RulerHeight);
-            y += RulerHeight;
-
-            Rect audioTrackRect = new Rect(LabelWidth, y, trackW, AudioTrackHeight);
-            y += AudioTrackHeight;
-
-            Rect triggerTrackRect = new Rect(LabelWidth, y, trackW, TriggerTrackHeight);
-            y += TriggerTrackHeight;
-
-            Rect initialPreviewRect = new Rect(0f, y, w, PreviewMinHeight);
-
-            _tracksView.DrawRuler(rulerRect, w, LabelWidth, _data, _viewport, _audioPreview.PlayheadTime);
-            _tracksView.DrawAudioTrack(
-                audioTrackRect,
-                new Rect(0f, audioTrackRect.y, LabelWidth, AudioTrackHeight),
-                w,
+            float duration = GetTimelineDuration();
+            _tracksView.DrawAndHandleLayout(
                 _data,
+                _serializedObject,
+                _markersProp,
                 _viewport,
-                _audioPreview.PlayheadTime,
-                ScheduleWaveformBake);
-            _tracksView.DrawTriggerTrack(
-                triggerTrackRect,
-                new Rect(0f, triggerTrackRect.y, LabelWidth, TriggerTrackHeight),
-                w,
-                _data,
-                _viewport,
-                _audioPreview.PlayheadTime);
-
-            Rect finalPreviewRect = _previewView.Draw(
-                initialPreviewRect, w, LabelWidth, PreviewMinHeight, _data, _audioPreview.PlayheadTime);
-
-            Rect inspectorRect = new Rect(0f, finalPreviewRect.yMax, w, InspectorHeight);
-            DrawInspectorStrip(inspectorRect);
-
-            if (_showLyricsPopup)
-            {
-                DrawLyricsPopup();
-                return;
-            }
-
-            _tracksView.HandleEvents(
-                rulerRect,
-                audioTrackRect,
-                triggerTrackRect,
-                w,
-                position.height,
-                LabelWidth,
-                _data,
-                _viewport,
-                _audioPreview,
+                duration,
+                ref _playheadTime,
+                ref _startPinTime,
+                ref _selectedMarkerIndex,
+                _isPlaying,
+                t => SetPlayhead(t, duration),
+                AddMarkerAtTime,
+                DeleteMarker,
+                SortMarkersByStartTime,
+                ScheduleWaveformBake,
                 Repaint);
+
+            _previewView.DrawLayout(_data, _playheadTime, position.width);
+
+            DrawBottomPanels();
+            HandleGlobalKeyboard();
+
+            if (_serializedObject.ApplyModifiedProperties())
+                Repaint();
         }
 
         // ══════════════════════════════════════════════════════════════════════
@@ -195,281 +267,504 @@ namespace UniLyricSync.Editor
         private void DrawWelcome()
         {
             GUILayout.FlexibleSpace();
-            GUILayout.BeginVertical();
-            GUILayout.Space(20f);
-
-            GUILayout.Label("UniLyricSync", EditorStyles.boldLabel);
-            GUILayout.Space(8f);
-            GUILayout.Label("No UniLyricData asset loaded.", EditorStyles.wordWrappedLabel);
-            GUILayout.Space(12f);
-
-            EditorGUI.BeginChangeCheck();
-            _data = (UniLyricData)EditorGUILayout.ObjectField(
-                "Lyric Data", _data, typeof(UniLyricData), false);
-            if (EditorGUI.EndChangeCheck())
+            using (new EditorGUILayout.HorizontalScope())
             {
-                _tracksView.ResetInteraction();
-                SaveLastDataGuid();
-            }
-
-            GUILayout.Space(8f);
-            GUILayout.Label("— or —", EditorStyles.centeredGreyMiniLabel);
-            GUILayout.Space(8f);
-
-            if (GUILayout.Button("Create New Lyric Data Asset"))
-            {
-                string path = EditorUtility.SaveFilePanelInProject(
-                    "Create Lyric Data", "NewUniLyricData", "asset",
-                    "Choose where to save the UniLyricData asset");
-
-                if (!string.IsNullOrEmpty(path))
+                GUILayout.FlexibleSpace();
+                using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox, GUILayout.Width(360f)))
                 {
-                    var newData = CreateInstance<UniLyricData>();
-                    AssetDatabase.CreateAsset(newData, path);
-                    AssetDatabase.SaveAssets();
-                    _data = newData;
-                    _tracksView.ResetInteraction();
-                    SaveLastDataGuid();
-                }
-            }
+                    GUILayout.Space(8f);
+                    GUILayout.Label("UniLyricSync", EditorStyles.boldLabel);
+                    GUILayout.Space(4f);
+                    GUILayout.Label("Assign an existing UniLyricData asset or create a new one.", EditorStyles.wordWrappedMiniLabel);
+                    GUILayout.Space(10f);
 
-            GUILayout.EndVertical();
+                    EditorGUI.BeginChangeCheck();
+                    var picked = (UniLyricData)EditorGUILayout.ObjectField(
+                        "Lyric Data", _data, typeof(UniLyricData), false);
+                    if (EditorGUI.EndChangeCheck() && picked != null)
+                        SetData(picked);
+
+                    GUILayout.Space(8f);
+                    GUILayout.Label("— or —", EditorStyles.centeredGreyMiniLabel);
+                    GUILayout.Space(8f);
+
+                    if (GUILayout.Button("Create New Lyric Data Asset", GUILayout.Height(28f)))
+                    {
+                        string path = EditorUtility.SaveFilePanelInProject(
+                            "Create Lyric Data", "NewUniLyricData", "asset",
+                            "Choose where to save the UniLyricData asset");
+
+                        if (!string.IsNullOrEmpty(path))
+                        {
+                            var newData = CreateInstance<UniLyricData>();
+                            AssetDatabase.CreateAsset(newData, path);
+                            AssetDatabase.SaveAssets();
+                            SetData(newData);
+                        }
+                    }
+
+                    GUILayout.Space(6f);
+                }
+                GUILayout.FlexibleSpace();
+            }
             GUILayout.FlexibleSpace();
         }
 
         // ══════════════════════════════════════════════════════════════════════
-        // TOOLBAR
+        // TOOLBAR (2 ROWS, NATIVE UNITY TOOLBAR)
         // ══════════════════════════════════════════════════════════════════════
-        private void DrawToolbar(Rect rect)
+        private void DrawToolbar()
         {
-            if (Event.current.type == EventType.Repaint)
-                EditorGUI.DrawRect(rect, new Color(0.22f, 0.22f, 0.22f, 1f));
+            float duration = GetTimelineDuration();
 
-            GUILayout.BeginArea(rect);
-            GUILayout.BeginHorizontal();
-            GUILayout.Space(8f);
-
-            EditorGUI.BeginChangeCheck();
-            _data = (UniLyricData)EditorGUILayout.ObjectField(
-                _data, typeof(UniLyricData), false, GUILayout.Width(160f));
-            if (EditorGUI.EndChangeCheck())
-            {
-                _tracksView.ResetInteraction();
-                SaveLastDataGuid();
-                _audioPreview.Stop();
-            }
-
-            GUILayout.Space(8f);
-
-            bool hasClip = _data != null && _data.audioClip != null;
-            GUI.enabled = hasClip;
-            if (_audioPreview.IsPlaying)
-            {
-                if (GUILayout.Button("■ Stop", GUILayout.Width(60f)))
-                    _audioPreview.Stop();
-            }
-            else
-            {
-                if (GUILayout.Button("▶ Play", GUILayout.Width(60f)))
-                    _audioPreview.Start(_data.audioClip);
-            }
-            GUI.enabled = true;
-
-            GUILayout.Space(4f);
-
-            GUI.enabled = _data != null;
-            if (GUILayout.Button("Set Lyrics", GUILayout.Width(80f)))
-            {
-                _lyricsEditBuffer = _data.lyricsText;
-                _showLyricsPopup = !_showLyricsPopup;
-            }
-            GUI.enabled = true;
-
-            GUILayout.Space(4f);
-
-            if (_data != null)
+            // Row 1: Asset, Playback, Time, Zoom, Clear All
+            using (new EditorGUILayout.HorizontalScope(EditorStyles.toolbar))
             {
                 EditorGUI.BeginChangeCheck();
-                AudioClip newClip = (AudioClip)EditorGUILayout.ObjectField(
-                    _data.audioClip, typeof(AudioClip), false, GUILayout.Width(160f));
-                if (EditorGUI.EndChangeCheck() && newClip != _data.audioClip)
-                {
-                    Undo.RecordObject(_data, "Assign AudioClip");
-                    _data.audioClip = newClip;
-                    EditorUtility.SetDirty(_data);
-
-                    if (newClip != null)
-                        ScheduleWaveformBake();
-
-                    _audioPreview.Stop();
-                }
-            }
-
-            GUILayout.FlexibleSpace();
-
-            GUI.enabled = hasClip;
-            if (GUILayout.Button("−", GUILayout.Width(22f))) _viewport.ZoomOut();
-            GUILayout.Label($"{_viewport.Zoom:F1}×", EditorStyles.miniLabel, GUILayout.Width(32f));
-            if (GUILayout.Button("+", GUILayout.Width(22f))) _viewport.ZoomIn();
-            if (GUILayout.Button("Fit", GUILayout.Width(28f))) _viewport.Reset();
-            GUI.enabled = true;
-
-            GUILayout.Space(6f);
-
-            GUI.enabled = hasClip;
-            GUI.color = new Color(0.6f, 0.85f, 1f);
-            if (GUILayout.Button("⏹ End", GUILayout.Width(52f)))
-            {
-                Undo.RecordObject(_data, "Set End Marker");
-                _data.endMarkerTime = _audioPreview.PlayheadTime;
-                EditorUtility.SetDirty(_data);
-            }
-            GUI.color = Color.white;
-            GUI.enabled = true;
-
-            GUILayout.Space(6f);
-
-            float clipLen = hasClip ? _data.audioClip.length : 0f;
-            GUILayout.Label(
-                $"{TimelineViewport.FormatTime(_audioPreview.PlayheadTime)} / {TimelineViewport.FormatTime(clipLen)}",
-                EditorStyles.boldLabel, GUILayout.Width(110f));
-
-            GUILayout.Space(4f);
-
-            GUI.enabled = _data != null;
-            GUI.color = new Color(1f, 0.6f, 0.6f);
-            if (GUILayout.Button("Clear All", GUILayout.Width(70f)))
-            {
-                if (EditorUtility.DisplayDialog("Clear All Triggers",
-                    "Remove all trigger markers?", "Clear", "Cancel"))
-                {
-                    Undo.RecordObject(_data, "Clear All Triggers");
-                    _data.markers.Clear();
-                    _data.endMarkerTime = 0f;
-                    EditorUtility.SetDirty(_data);
-                    _tracksView.ResetInteraction();
-                }
-            }
-            GUI.color = Color.white;
-            GUI.enabled = true;
-
-            GUILayout.Space(8f);
-            GUILayout.EndHorizontal();
-            GUILayout.EndArea();
-        }
-
-        // ══════════════════════════════════════════════════════════════════════
-        // INSPECTOR STRIP
-        // ══════════════════════════════════════════════════════════════════════
-        private void DrawInspectorStrip(Rect inspectorRect)
-        {
-            if (Event.current.type == EventType.Repaint)
-            {
-                EditorGUI.DrawRect(inspectorRect, new Color(0.17f, 0.17f, 0.17f, 1f));
-                EditorGUI.DrawRect(new Rect(0f, inspectorRect.y, position.width, 0.5f),
-                                   new Color(0f, 0f, 0f, 0.5f));
-            }
-
-            float x = 8f;
-            float y = inspectorRect.y + 8f;
-            int selected = _tracksView.SelectedMarker;
-
-            if (selected >= 0 && selected < _data.markers.Count)
-            {
-                UniLyricMarker m = _data.markers[selected];
-
-                GUI.color = new Color(0.7f, 0.7f, 0.7f);
-                GUI.Label(new Rect(x, y, 60f, 18f), "Selected:", EditorStyles.miniLabel);
-                GUI.color = Color.white;
-                x += 62f;
-
-                GUI.Label(new Rect(x, y, 100f, 18f),
-                    $"\"{m.word}\" #{selected}", EditorStyles.miniBoldLabel);
-                x += 104f;
-
-                GUI.color = new Color(0.6f, 0.6f, 0.6f);
-                GUI.Label(new Rect(x, y, 40f, 18f), "Time:", EditorStyles.miniLabel);
-                GUI.color = Color.white;
-                x += 42f;
-
-                EditorGUI.BeginChangeCheck();
-                float newTime = EditorGUI.FloatField(new Rect(x, y - 1f, 55f, 16f), m.time);
+                var picked = (UniLyricData)EditorGUILayout.ObjectField(
+                    _data, typeof(UniLyricData), false, GUILayout.MinWidth(130f), GUILayout.MaxWidth(200f));
                 if (EditorGUI.EndChangeCheck())
+                    SetData(picked);
+
+                GUILayout.Space(4f);
+
+                if (GUILayout.Button(_isPlaying ? "Pause" : "Play", EditorStyles.toolbarButton, GUILayout.Width(48f)))
+                    TogglePlay();
+
+                if (GUILayout.Button(new GUIContent("From Pin", "Play immediately from the green Start Pin"),
+                        EditorStyles.toolbarButton, GUILayout.Width(62f)))
+                    PlayFromStartPin();
+
+                if (GUILayout.Button(new GUIContent("Stop", "Stop and return playhead to the green Start Pin"),
+                        EditorStyles.toolbarButton, GUILayout.Width(42f)))
                 {
-                    int movedWordIdx = m.wordIndex;
-                    Undo.RecordObject(_data, "Edit Trigger Time");
-                    m.time = Mathf.Clamp(newTime, 0f,
-                        _data.audioClip != null ? _data.audioClip.length : 999f);
-                    _data.markers[selected] = m;
-                    _data.SortMarkers();
-                    _tracksView.SelectedMarker =
-                        TimelineTracksView.FindMarkerIndexByWordIndex(_data, movedWordIdx);
-                    EditorUtility.SetDirty(_data);
+                    StopPreview();
+                    _playheadTime = Mathf.Clamp(_startPinTime, 0f, duration);
                 }
-            }
-            else
-            {
-                GUI.color = new Color(0.45f, 0.45f, 0.45f);
-                GUI.Label(new Rect(x, y, 320f, 18f),
-                    "Click a trigger to select · Click track to add · Right-click to delete",
-                    EditorStyles.miniLabel);
+
+                GUILayout.Space(4f);
+                GUILayout.Label(
+                    $"{TimelineViewport.FormatTime(_playheadTime)} / {TimelineViewport.FormatTime(duration)}  (Pin {TimelineViewport.FormatTime(_startPinTime)})",
+                    EditorStyles.miniLabel, GUILayout.Width(178f));
+
+                GUILayout.FlexibleSpace();
+
+                if (GUILayout.Button("−", EditorStyles.toolbarButton, GUILayout.Width(20f)))
+                    _viewport.ZoomOut();
+                _viewport.Zoom = GUILayout.HorizontalSlider(_viewport.Zoom, TimelineViewport.MinZoom, TimelineViewport.MaxZoom, GUILayout.Width(76f));
+                if (GUILayout.Button("+", EditorStyles.toolbarButton, GUILayout.Width(20f)))
+                    _viewport.ZoomIn();
+                if (GUILayout.Button("Fit", EditorStyles.toolbarButton, GUILayout.Width(28f)))
+                    _viewport.FitToWidth(Mathf.Max(60f, position.width - TimelineTracksView.LabelWidth), duration);
+
+                GUILayout.Space(4f);
+                GUI.color = new Color(1f, 0.72f, 0.72f);
+                if (GUILayout.Button("Clear All", EditorStyles.toolbarButton, GUILayout.Width(60f)))
+                {
+                    if (_markersProp.arraySize > 0 && EditorUtility.DisplayDialog(
+                            "Clear All Markers", "Remove all word markers from this asset?", "Clear", "Cancel"))
+                    {
+                        _markersProp.ClearArray();
+                        _selectedMarkerIndex = -1;
+                        _tracksView.ResetInteraction();
+                    }
+                }
                 GUI.color = Color.white;
             }
+
+            // Row 2: Word/Marker authoring actions
+            using (new EditorGUILayout.HorizontalScope(EditorStyles.toolbar))
+            {
+                int wordCount = CountWords(_lyricsProp.stringValue);
+                int markerCount = _markersProp.arraySize;
+                GUILayout.Label($"Words: {markerCount}/{wordCount}", EditorStyles.miniLabel, GUILayout.Width(82f));
+
+                bool canAddMarker = wordCount > 0 && markerCount < wordCount;
+                using (new EditorGUI.DisabledScope(!canAddMarker))
+                {
+                    var addContent = new GUIContent(
+                        "+ Marker",
+                        canAddMarker
+                            ? "Add marker for the next unmapped word at the playhead"
+                            : (wordCount == 0 ? "Enter lyrics first before adding markers" : "All words already have markers"));
+                    if (GUILayout.Button(addContent, EditorStyles.toolbarButton, GUILayout.Width(68f)))
+                        AddMarkerAtTime(_playheadTime);
+                }
+
+                if (GUILayout.Button("Auto-Split Words", EditorStyles.toolbarButton, GUILayout.Width(108f)))
+                    AutoSplitWordsFromLyrics();
+
+                GUILayout.FlexibleSpace();
+                GUILayout.Label("Space: Play/Pause · Alt+Click ruler: Start Pin · Drag edges: Resize", EditorStyles.miniLabel);
+            }
         }
 
         // ══════════════════════════════════════════════════════════════════════
-        // LYRICS POPUP
+        // BOTTOM SPLIT PANELS (LYRICS + SETTINGS / MARKER / VALIDATION)
         // ══════════════════════════════════════════════════════════════════════
-        private void DrawLyricsPopup()
+        private void DrawBottomPanels()
         {
-            float pw = Mathf.Min(460f, position.width - 40f);
-            float ph = 220f;
-            float px = (position.width - pw) * 0.5f;
-            float py = 40f;
-            Rect popupRect = new Rect(px, py, pw, ph);
-
-            if (Event.current.type == EventType.Repaint)
+            EditorGUILayout.Space(2f);
+            using (new EditorGUILayout.HorizontalScope(GUILayout.ExpandHeight(true)))
             {
-                EditorGUI.DrawRect(new Rect(px + 4f, py + 4f, pw, ph), new Color(0f, 0f, 0f, 0.4f));
-                EditorGUI.DrawRect(popupRect, new Color(0.2f, 0.2f, 0.2f, 1f));
-                DrawRectOutline(popupRect, new Color(0.4f, 0.4f, 0.4f), 1f);
+                // Left column: AudioClip + Lyrics editor
+                using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox, GUILayout.Width(position.width * 0.50f)))
+                {
+                    EditorGUI.BeginChangeCheck();
+                    EditorGUILayout.PropertyField(_audioClipProp, new GUIContent("Audio Clip"));
+                    if (EditorGUI.EndChangeCheck())
+                    {
+                        StopPreview();
+                        if (_audioClipProp.objectReferenceValue != null)
+                            ScheduleWaveformBake();
+                    }
+
+                    EditorGUILayout.LabelField("Lyrics", EditorStyles.boldLabel);
+                    _lyricsScroll = EditorGUILayout.BeginScrollView(_lyricsScroll, GUILayout.ExpandHeight(true));
+                    EditorGUI.BeginChangeCheck();
+                    string editedLyrics = EditorGUILayout.TextArea(_lyricsProp.stringValue, GUILayout.ExpandHeight(true));
+                    if (EditorGUI.EndChangeCheck())
+                        _lyricsProp.stringValue = editedLyrics;
+                    EditorGUILayout.EndScrollView();
+                }
+
+                // Right column: Highlight Settings, Selected Marker, Validation
+                using (new EditorGUILayout.VerticalScope(EditorStyles.helpBox, GUILayout.ExpandWidth(true)))
+                {
+                    _inspectorScroll = EditorGUILayout.BeginScrollView(_inspectorScroll, GUILayout.ExpandHeight(true));
+
+                    EditorGUILayout.LabelField("Highlight Settings", EditorStyles.boldLabel);
+                    EditorGUILayout.PropertyField(_defaultColorProp, new GUIContent("Default Color"));
+                    EditorGUILayout.PropertyField(_highlightColorProp, new GUIContent("Highlight Color"));
+                    EditorGUILayout.PropertyField(_doneColorProp, new GUIContent("Done Color"));
+                    EditorGUILayout.PropertyField(_transitionDurationProp, new GUIContent("Transition (s)"));
+
+                    EditorGUILayout.Space(8f);
+                    DrawSelectedMarkerInspector();
+
+                    EditorGUILayout.Space(8f);
+                    DrawValidationPanel();
+
+                    EditorGUILayout.EndScrollView();
+                }
+            }
+        }
+
+        private void DrawSelectedMarkerInspector()
+        {
+            EditorGUILayout.LabelField("Selected Marker", EditorStyles.boldLabel);
+            if (_selectedMarkerIndex < 0 || _selectedMarkerIndex >= _markersProp.arraySize)
+            {
+                EditorGUILayout.LabelField("Click a marker on the Trigger track to edit, or click empty space to add.", EditorStyles.wordWrappedMiniLabel);
+                return;
             }
 
-            GUILayout.BeginArea(popupRect);
-            GUILayout.Label("Edit Lyrics", EditorStyles.boldLabel);
+            SerializedProperty elem = _markersProp.GetArrayElementAtIndex(_selectedMarkerIndex);
+            SerializedProperty startProp = elem.FindPropertyRelative("startTime");
+            SerializedProperty endProp = elem.FindPropertyRelative("endTime");
+            SerializedProperty charStartProp = elem.FindPropertyRelative("charStart");
+            SerializedProperty charLengthProp = elem.FindPropertyRelative("charLength");
 
-            _lyricsEditBuffer = EditorGUILayout.TextArea(_lyricsEditBuffer, GUILayout.Height(120f));
+            var previewMarker = new UniLyricMarker(
+                startProp.floatValue,
+                endProp.floatValue,
+                charStartProp.intValue,
+                charLengthProp.intValue);
 
-            int wordCount = CountWords(_lyricsEditBuffer);
-            EditorGUILayout.LabelField($"{wordCount} words detected", EditorStyles.centeredGreyMiniLabel);
+            string wordText = UniLyricEvaluator.GetMarkerSubstring(_lyricsProp.stringValue, in previewMarker);
+            EditorGUILayout.LabelField("Word", string.IsNullOrEmpty(wordText) ? "(out of range)" : $"\"{wordText}\" (#{_selectedMarkerIndex})");
 
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Apply"))
+            EditorGUILayout.PropertyField(startProp, new GUIContent("Start Time (s)"));
+            EditorGUILayout.PropertyField(endProp, new GUIContent("End Time (s)"));
+            EditorGUILayout.PropertyField(charStartProp, new GUIContent("Char Start"));
+            EditorGUILayout.PropertyField(charLengthProp, new GUIContent("Char Length"));
+
+            if (startProp.floatValue < 0f) startProp.floatValue = 0f;
+            if (endProp.floatValue < startProp.floatValue) endProp.floatValue = startProp.floatValue;
+            if (charStartProp.intValue < 0) charStartProp.intValue = 0;
+            if (charLengthProp.intValue < 1) charLengthProp.intValue = 1;
+
+            EditorGUILayout.Space(4f);
+            if (GUILayout.Button("Delete Selected Marker"))
+                DeleteMarker(_selectedMarkerIndex);
+        }
+
+        private void DrawValidationPanel()
+        {
+            _validationIssues.Clear();
+            int count = _data.Validate(_validationIssues);
+
+            if (count == 0)
             {
-                Undo.RecordObject(_data, "Set Lyrics");
-                _data.lyricsText = _lyricsEditBuffer;
-                _data.ValidateAndNormalize();
-                _tracksView.ClampSelection(_data);
-                EditorUtility.SetDirty(_data);
-                _showLyricsPopup = false;
-                Repaint();
+                EditorGUILayout.HelpBox("Data contract valid (0 issues).", MessageType.None);
+                return;
             }
-            if (GUILayout.Button("Cancel"))
-                _showLyricsPopup = false;
-            GUILayout.EndHorizontal();
-            GUILayout.EndArea();
+
+            EditorGUILayout.LabelField($"Validation ({count})", EditorStyles.boldLabel);
+            int shown = Mathf.Min(count, 5);
+            for (int i = 0; i < shown; i++)
+            {
+                UniLyricValidationIssue issue = _validationIssues[i];
+                MessageType msgType = issue.Severity == UniLyricValidationSeverity.Error
+                    ? MessageType.Error
+                    : MessageType.Warning;
+                EditorGUILayout.HelpBox(issue.ToString(), msgType);
+            }
+
+            if (count > shown)
+                EditorGUILayout.LabelField($"...and {count - shown} more issue(s).", EditorStyles.miniLabel);
         }
 
         // ══════════════════════════════════════════════════════════════════════
-        // HELPERS
+        // KEYBOARD & PLAYBACK
         // ══════════════════════════════════════════════════════════════════════
+        private void HandleGlobalKeyboard()
+        {
+            Event e = Event.current;
+            if (e.type != EventType.KeyDown || EditorGUIUtility.editingTextField)
+                return;
+
+            if (e.keyCode == KeyCode.Space)
+            {
+                TogglePlay();
+                e.Use();
+            }
+            else if ((e.keyCode == KeyCode.Delete || e.keyCode == KeyCode.Backspace)
+                     && _selectedMarkerIndex >= 0
+                     && _selectedMarkerIndex < _markersProp.arraySize)
+            {
+                DeleteMarker(_selectedMarkerIndex);
+                e.Use();
+            }
+        }
+
+        private void HandlePinMenuRequested(float newPinTime)
+        {
+            _startPinTime = Mathf.Clamp(newPinTime, 0f, GetTimelineDuration());
+            if (!_isPlaying)
+                _playheadTime = _startPinTime;
+        }
+
+        private void TogglePlay()
+        {
+            if (_isPlaying) StopPreview();
+            else StartPreview();
+        }
+
+        private void StartPreview()
+        {
+            if (_data == null)
+                return;
+
+            float duration = GetTimelineDuration();
+            if (duration > 0f && _playheadTime >= duration - 0.01f)
+                _playheadTime = Mathf.Clamp(_startPinTime, 0f, duration);
+
+            _isPlaying = true;
+            _lastUpdateTime = EditorApplication.timeSinceStartup;
+            _playStartWallTime = _lastUpdateTime;
+            _playStartTrackTime = _playheadTime;
+
+            if (_data.AudioClip != null && EditorAudioPreview.IsAvailable)
+                EditorAudioPreview.Play(_data.AudioClip, _playheadTime);
+        }
+
+        private void PlayFromStartPin()
+        {
+            if (_data == null)
+                return;
+
+            float duration = GetTimelineDuration();
+            _playheadTime = Mathf.Clamp(_startPinTime, 0f, duration);
+            StartPreview();
+            Repaint();
+        }
+
+        private void StopPreview()
+        {
+            _isPlaying = false;
+            EditorAudioPreview.Stop();
+        }
+
+        private void SetPlayhead(float timeSeconds, float duration)
+        {
+            _playheadTime = Mathf.Clamp(timeSeconds, 0f, duration);
+            if (_isPlaying)
+            {
+                _playStartWallTime = EditorApplication.timeSinceStartup;
+                _playStartTrackTime = _playheadTime;
+                if (_data != null && _data.AudioClip != null && EditorAudioPreview.IsAvailable)
+                    EditorAudioPreview.Seek(_data.AudioClip, _playheadTime);
+            }
+        }
+
+        // ══════════════════════════════════════════════════════════════════════
+        // MARKER AUTHORING
+        // ══════════════════════════════════════════════════════════════════════
+        private void AddMarkerAtTime(float startTime)
+        {
+            string lyrics = _lyricsProp.stringValue ?? string.Empty;
+            if (!TryFindNextUnmappedWordSpan(lyrics, out int charStart, out int charLength))
+            {
+                int wordCount = CountWords(lyrics);
+                ShowNotification(new GUIContent(
+                    wordCount == 0
+                        ? "Enter lyrics before adding markers."
+                        : $"All {wordCount} word(s) already have markers."));
+                return;
+            }
+
+            float duration = Mathf.Max(1f, GetTimelineDuration());
+            float endTime = Mathf.Min(duration, startTime + 0.35f);
+            if (endTime <= startTime)
+                endTime = startTime + MinMarkerDuration;
+
+            int newIndex = _markersProp.arraySize;
+            _markersProp.InsertArrayElementAtIndex(newIndex);
+            SerializedProperty elem = _markersProp.GetArrayElementAtIndex(newIndex);
+            elem.FindPropertyRelative("startTime").floatValue = startTime;
+            elem.FindPropertyRelative("endTime").floatValue = endTime;
+            elem.FindPropertyRelative("charStart").intValue = charStart;
+            elem.FindPropertyRelative("charLength").intValue = charLength;
+
+            _selectedMarkerIndex = newIndex;
+            SortMarkersByStartTime();
+        }
+
+        private void DeleteMarker(int index)
+        {
+            if (index < 0 || index >= _markersProp.arraySize)
+                return;
+
+            _markersProp.DeleteArrayElementAtIndex(index);
+            if (_selectedMarkerIndex >= _markersProp.arraySize)
+                _selectedMarkerIndex = _markersProp.arraySize - 1;
+        }
+
+        private void AutoSplitWordsFromLyrics()
+        {
+            string lyrics = _lyricsProp.stringValue ?? string.Empty;
+            ExtractWordSpans(lyrics, _wordSpansBuffer);
+
+            if (_wordSpansBuffer.Count == 0)
+                return;
+
+            float totalDuration = Mathf.Max(_wordSpansBuffer.Count * 0.25f, GetTimelineDuration());
+            float step = totalDuration / _wordSpansBuffer.Count;
+
+            _markersProp.ClearArray();
+            for (int k = 0; k < _wordSpansBuffer.Count; k++)
+            {
+                _markersProp.InsertArrayElementAtIndex(k);
+                SerializedProperty elem = _markersProp.GetArrayElementAtIndex(k);
+                elem.FindPropertyRelative("startTime").floatValue = k * step;
+                elem.FindPropertyRelative("endTime").floatValue = (k + 1) * step;
+                elem.FindPropertyRelative("charStart").intValue = _wordSpansBuffer[k].start;
+                elem.FindPropertyRelative("charLength").intValue = _wordSpansBuffer[k].length;
+            }
+
+            _selectedMarkerIndex = 0;
+        }
+
+        private bool TryFindNextUnmappedWordSpan(string lyrics, out int charStart, out int charLength)
+        {
+            charStart = 0;
+            charLength = 0;
+
+            ExtractWordSpans(lyrics, _wordSpansBuffer);
+            if (_wordSpansBuffer.Count == 0 || _markersProp.arraySize >= _wordSpansBuffer.Count)
+                return false;
+
+            for (int w = 0; w < _wordSpansBuffer.Count; w++)
+            {
+                int spanStart = _wordSpansBuffer[w].start;
+                int spanEnd = spanStart + _wordSpansBuffer[w].length;
+                bool isMapped = false;
+
+                for (int m = 0; m < _markersProp.arraySize; m++)
+                {
+                    SerializedProperty elem = _markersProp.GetArrayElementAtIndex(m);
+                    int mStart = elem.FindPropertyRelative("charStart").intValue;
+                    int mLen = elem.FindPropertyRelative("charLength").intValue;
+                    if (mLen <= 0)
+                        continue;
+
+                    int mEnd = mStart + mLen;
+                    if (spanStart < mEnd && mStart < spanEnd)
+                    {
+                        isMapped = true;
+                        break;
+                    }
+                }
+
+                if (!isMapped)
+                {
+                    charStart = spanStart;
+                    charLength = _wordSpansBuffer[w].length;
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private void SortMarkersByStartTime()
+        {
+            int count = _markersProp.arraySize;
+            if (count <= 1)
+                return;
+
+            var items = new (UniLyricMarker marker, bool wasSelected)[count];
+            for (int i = 0; i < count; i++)
+            {
+                SerializedProperty elem = _markersProp.GetArrayElementAtIndex(i);
+                items[i] = (
+                    new UniLyricMarker(
+                        elem.FindPropertyRelative("startTime").floatValue,
+                        elem.FindPropertyRelative("endTime").floatValue,
+                        elem.FindPropertyRelative("charStart").intValue,
+                        elem.FindPropertyRelative("charLength").intValue),
+                    i == _selectedMarkerIndex);
+            }
+
+            Array.Sort(items, (a, b) => a.marker.startTime.CompareTo(b.marker.startTime));
+
+            for (int i = 0; i < count; i++)
+            {
+                SerializedProperty elem = _markersProp.GetArrayElementAtIndex(i);
+                elem.FindPropertyRelative("startTime").floatValue = items[i].marker.startTime;
+                elem.FindPropertyRelative("endTime").floatValue = items[i].marker.endTime;
+                elem.FindPropertyRelative("charStart").intValue = items[i].marker.charStart;
+                elem.FindPropertyRelative("charLength").intValue = items[i].marker.charLength;
+                if (items[i].wasSelected)
+                    _selectedMarkerIndex = i;
+            }
+        }
+
+        private void ClampSelectedMarker()
+        {
+            if (_markersProp == null || _markersProp.arraySize == 0)
+                _selectedMarkerIndex = -1;
+            else if (_selectedMarkerIndex >= _markersProp.arraySize)
+                _selectedMarkerIndex = _markersProp.arraySize - 1;
+        }
+
+        private float GetTimelineDuration()
+        {
+            if (_data == null)
+                return 0f;
+
+            float duration = UniLyricEvaluator.GetTrackDuration(_data);
+            return duration > 0f ? duration : 10f;
+        }
+
         private void ScheduleWaveformBake()
         {
-            if (_isBakeScheduled || _data == null || _data.audioClip == null)
+            if (_isBakeScheduled || _data == null || _data.AudioClip == null)
                 return;
 
             _isBakeScheduled = true;
-            AudioClip targetClip = _data.audioClip;
+            AudioClip targetClip = _data.AudioClip;
 
             EditorApplication.delayCall += () =>
             {
@@ -483,48 +778,39 @@ namespace UniLyricSync.Editor
             };
         }
 
-        private static int CountWords(string text)
+        private static void ExtractWordSpans(string lyrics, List<(int start, int length)> output)
         {
-            if (string.IsNullOrWhiteSpace(text)) return 0;
+            output.Clear();
+            if (string.IsNullOrEmpty(lyrics))
+                return;
+
+            int i = 0;
+            while (i < lyrics.Length)
+            {
+                while (i < lyrics.Length && char.IsWhiteSpace(lyrics[i])) i++;
+                if (i >= lyrics.Length) break;
+                int start = i;
+                while (i < lyrics.Length && !char.IsWhiteSpace(lyrics[i])) i++;
+                output.Add((start, i - start));
+            }
+        }
+
+        private static int CountWords(string lyrics)
+        {
+            if (string.IsNullOrEmpty(lyrics))
+                return 0;
 
             int count = 0;
-            bool inWord = false;
-            for (int i = 0; i < text.Length; i++)
+            int i = 0;
+            while (i < lyrics.Length)
             {
-                char c = text[i];
-                bool isSep = c == ' ' || c == '\t' || c == '\n' || c == '\r';
-                if (!isSep && !inWord)
-                {
-                    count++;
-                    inWord = true;
-                }
-                else if (isSep)
-                {
-                    inWord = false;
-                }
+                while (i < lyrics.Length && char.IsWhiteSpace(lyrics[i])) i++;
+                if (i >= lyrics.Length) break;
+                count++;
+                while (i < lyrics.Length && !char.IsWhiteSpace(lyrics[i])) i++;
             }
+
             return count;
-        }
-
-        private static void DrawRectOutline(Rect r, Color col, float thickness)
-        {
-            EditorGUI.DrawRect(new Rect(r.x, r.y, r.width, thickness), col);
-            EditorGUI.DrawRect(new Rect(r.x, r.yMax - thickness, r.width, thickness), col);
-            EditorGUI.DrawRect(new Rect(r.x, r.y, thickness, r.height), col);
-            EditorGUI.DrawRect(new Rect(r.xMax - thickness, r.y, thickness, r.height), col);
-        }
-
-        public void SaveLastDataGuid()
-        {
-            if (_data == null)
-            {
-                EditorPrefs.DeleteKey(LastDataGuidPrefKey);
-                return;
-            }
-
-            string path = AssetDatabase.GetAssetPath(_data);
-            string guid = AssetDatabase.AssetPathToGUID(path);
-            EditorPrefs.SetString(LastDataGuidPrefKey, guid);
         }
     }
 }

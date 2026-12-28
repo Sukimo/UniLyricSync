@@ -12,20 +12,29 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: d1bcd42b44c21dd4785886b9efb54011, type: 3}
   m_Name: Sample1
   m_EditorClassIdentifier: UniLyricSync.Runtime::UniLyricSync.UniLyricData
+  schemaVersion: 2
   audioClip: {fileID: 8300000, guid: 9c58966a42a60c149aca2e6613b645dd, type: 3}
   lyricsText: Words light up
   markers:
-  - time: 0.07407473
-    wordIndex: 0
-    word: Words
-  - time: 0.3748293
-    wordIndex: 1
-    word: light
-  - time: 0.52075094
-    wordIndex: 2
-    word: up
-  highlightColor: {r: 1, g: 1, b: 1, a: 1}
-  defaultColor: {r: 0.55, g: 0.55, b: 0.55, a: 1}
-  doneColor: {r: 0.35, g: 0.35, b: 0.35, a: 1}
-  transitionSmoothness: 0.08
-  endMarkerTime: 0.662217
+  - startTime: 0.07407473
+    endTime: 0.3748293
+    charStart: 0
+    charLength: 5
+  - startTime: 0.3748293
+    endTime: 0.52075094
+    charStart: 6
+    charLength: 5
+  - startTime: 0.52075094
+    endTime: 0.662217
+    charStart: 12
+    charLength: 2
+  defaultColor:
+    serializedVersion: 2
+    rgba: 4287401100
+  highlightColor:
+    serializedVersion: 2
+    rgba: 4294967295
+  doneColor:
+    serializedVersion: 2
+    rgba: 4284111450
+  transitionDuration: 0.08

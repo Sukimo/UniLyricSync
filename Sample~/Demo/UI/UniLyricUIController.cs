@@ -24,15 +24,19 @@ namespace UniLyricSync.Demo
         private int _selectedIndex = -1;
         private bool _ignoreCallbacks = false;
 
-        // Clone cache — one clone per asset, created on first selection
-        private readonly Dictionary<UniLyricData, UniLyricData> _cloneCache
-            = new Dictionary<UniLyricData, UniLyricData>();
+        // Runtime-created instances so the demo slider never mutates shipped assets
+        private readonly List<UniLyricData> _runtimeInstances = new List<UniLyricData>();
+        private UniLyricData _activeSource;
+        private float _overrideTransition = -1f;
 
         // ══════════════════════════════════════════════════════════════════════
         private void OnEnable()
         {
-            if (player != null && player.data != null)
-                player.data = GetOrClone(player.data);
+            if (player != null && player.Data != null)
+            {
+                _activeSource = player.Data;
+                _overrideTransition = _activeSource.TransitionDuration;
+            }
 
             var root = GetComponent<UIDocument>().rootVisualElement;
             Bind(root);
@@ -43,9 +47,12 @@ namespace UniLyricSync.Demo
 
         private void OnDisable()
         {
-            foreach (var clone in _cloneCache.Values)
-                if (clone != null) Destroy(clone);
-            _cloneCache.Clear();
+            for (int i = 0; i < _runtimeInstances.Count; i++)
+            {
+                if (_runtimeInstances[i] != null)
+                    Destroy(_runtimeInstances[i]);
+            }
+            _runtimeInstances.Clear();
         }
 
         // ══════════════════════════════════════════════════════════════════════
@@ -70,12 +77,17 @@ namespace UniLyricSync.Demo
         private void RegisterCallbacks()
         {
             _btnPlay?.RegisterCallback<ClickEvent>(_ => player?.Play());
-            _btnPause?.RegisterCallback<ClickEvent>(_ => player?.Pause());
+            _btnPause?.RegisterCallback<ClickEvent>(_ =>
+            {
+                if (player == null) return;
+                if (player.IsPaused) player.Resume();
+                else player.Pause();
+            });
             _btnStop?.RegisterCallback<ClickEvent>(_ => player?.Stop());
 
             _toggleLoop?.RegisterValueChangedCallback(e =>
             {
-                if (player != null) player.loop = e.newValue;
+                if (player != null) player.Loop = e.newValue;
             });
 
             if (_sliderTransition != null)
@@ -83,8 +95,9 @@ namespace UniLyricSync.Demo
                 _sliderTransition.RegisterValueChangedCallback(e =>
                 {
                     if (_ignoreCallbacks) return;
-                    if (player?.data != null) player.data.transitionSmoothness = e.newValue;
+                    _overrideTransition = e.newValue;
                     if (_labelTransition != null) _labelTransition.text = e.newValue.ToString("F2");
+                    ApplyRuntimeDataWithTransition(_overrideTransition);
                 });
             }
         }
@@ -139,10 +152,10 @@ namespace UniLyricSync.Demo
                 var entry = catalogEntries[index];
 
                 element.Q<Label>("row-name").text = entry != null ? entry.name : "—";
-                element.Q<Label>("row-dur").text = entry?.audioClip != null
-                    ? FormatDuration(entry.audioClip.length) : "--:--";
+                element.Q<Label>("row-dur").text = entry?.AudioClip != null
+                    ? FormatDuration(entry.AudioClip.length) : "--:--";
                 element.Q<Label>("row-words").text = entry != null
-                    ? $"{entry.Words.Length} words" : "";
+                    ? $"{entry.Markers.Length} words" : "";
 
                 element.style.backgroundColor = index == _selectedIndex
                     ? new Color(0.22f, 0.40f, 0.70f)
@@ -164,21 +177,40 @@ namespace UniLyricSync.Demo
             var entry = catalogEntries[_selectedIndex];
             if (entry == null || player == null) return;
 
-            player.Stop();
-            player.data = GetOrClone(entry);
+            _activeSource = entry;
+            _overrideTransition = entry.TransitionDuration;
+            player.SetData(entry);
             SyncUIToData();
             _catalogList.RefreshItems();
         }
 
-        private UniLyricData GetOrClone(UniLyricData original)
+        private void ApplyRuntimeDataWithTransition(float transitionSeconds)
         {
-            if (_cloneCache.TryGetValue(original, out var existing))
-                return existing;
+            if (player == null || _activeSource == null) return;
 
-            var clone = Instantiate(original);
-            clone.name = original.name + " (Runtime)";
-            _cloneCache[original] = clone;
-            return clone;
+            bool wasPlaying = player.IsPlaying;
+            float savedTime = player.CurrentTime;
+
+            var runtimeCopy = UniLyricData.CreateRuntimeInstance(
+                _activeSource.AudioClip,
+                _activeSource.LyricsText,
+                _activeSource.Markers,
+                _activeSource.DefaultColor,
+                _activeSource.HighlightColor,
+                _activeSource.DoneColor,
+                transitionSeconds);
+            _runtimeInstances.Add(runtimeCopy);
+
+            player.SetData(runtimeCopy);
+            if (wasPlaying)
+            {
+                player.Play();
+                player.Seek(savedTime);
+            }
+            else
+            {
+                player.EvaluateAtTime(savedTime, fireEvents: false);
+            }
         }
 
         // ══════════════════════════════════════════════════════════════════════
@@ -186,14 +218,14 @@ namespace UniLyricSync.Demo
         // ══════════════════════════════════════════════════════════════════════
         private void SyncUIToData()
         {
-            if (player?.data == null) return;
-            var d = player.data;
+            if (player?.Data == null) return;
+            var d = player.Data;
 
             _ignoreCallbacks = true;
 
-            if (_sliderTransition != null) _sliderTransition.value = d.transitionSmoothness;
-            if (_labelTransition != null) _labelTransition.text = d.transitionSmoothness.ToString("F2");
-            if (_toggleLoop != null) _toggleLoop.value = player.loop;
+            if (_sliderTransition != null) _sliderTransition.value = d.TransitionDuration;
+            if (_labelTransition != null) _labelTransition.text = d.TransitionDuration.ToString("F2");
+            if (_toggleLoop != null) _toggleLoop.value = player.Loop;
 
             _ignoreCallbacks = false;
         }

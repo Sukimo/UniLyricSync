@@ -1,157 +1,126 @@
 // Editor-only. Will NOT be included in player builds.
+using System;
+using System.Text;
 using UnityEditor;
 using UnityEngine;
 
 namespace UniLyricSync.Editor
 {
     /// <summary>
-    /// Renders the TMP-style lyric preview panel using reusable GUIContent (zero per-word GUIContent alloc)
-    /// and UniLyricData's configured highlight/default/done colors.
+    /// Renders the live highlight preview strip by calling Runtime's <see cref="UniLyricEvaluator.EvaluateAllWordColors"/>.
+    /// Preview fidelity matches <see cref="UniLyricPlayer"/> exactly.
     /// </summary>
     internal sealed class LyricPreviewView
     {
-        private static readonly GUIContent TempContent = new GUIContent();
+        private readonly StringBuilder _builder = new StringBuilder(512);
+        private readonly GUIContent _tempContent = new GUIContent();
+        private Color32[] _wordColors = Array.Empty<Color32>();
+        private int[] _orderBuffer = Array.Empty<int>();
+        private GUIStyle _previewStyle;
 
-        private GUIStyle _wordStyle;
-        private GUIStyle _wordActiveStyle;
-        private GUIStyle _wordDoneStyle;
-        private bool _stylesInitialised;
-
-        public Rect Draw(
-            Rect initialRect,
-            float windowWidth,
-            float labelWidth,
-            float minHeight,
-            UniLyricData data,
-            float playheadTime)
+        public void DrawLayout(UniLyricData data, float playheadTime, float windowWidth)
         {
-            InitStyles();
+            EnsureStyle();
 
-            bool isRepaint = Event.current.type == EventType.Repaint;
+            string lyrics = data != null ? data.LyricsText : string.Empty;
+            UniLyricMarker[] markers = data != null ? data.Markers : Array.Empty<UniLyricMarker>();
 
-            if (isRepaint)
+            if (_wordColors.Length < markers.Length)
+                _wordColors = new Color32[Mathf.Max(1, markers.Length)];
+
+            if (data != null)
+                UniLyricEvaluator.EvaluateAllWordColors(data, playheadTime, _wordColors, out _);
+
+            _builder.Clear();
+            if (string.IsNullOrEmpty(lyrics))
             {
-                EditorGUI.DrawRect(initialRect, new Color(0.07f, 0.07f, 0.07f, 1f));
-                EditorGUI.DrawRect(new Rect(0f, initialRect.y, windowWidth, 0.5f),
-                                   new Color(0f, 0f, 0f, 0.6f));
+                _builder.Append("<color=#888888>(No lyrics yet)</color>");
+            }
+            else
+            {
+                Color32 defaultCol = data.DefaultColor;
+                int cursor = 0;
 
-                GUI.color = new Color(0.5f, 0.5f, 0.5f);
-                GUI.Label(new Rect(8f, initialRect.y + 4f, 160f, 14f),
-                          "scene preview — TextMeshPro", EditorStyles.miniLabel);
+                if (_orderBuffer.Length < markers.Length)
+                    _orderBuffer = new int[markers.Length];
+
+                for (int i = 0; i < markers.Length; i++)
+                    _orderBuffer[i] = i;
+
+                Array.Sort(_orderBuffer, 0, markers.Length,
+                    System.Collections.Generic.Comparer<int>.Create(
+                        (a, b) => markers[a].charStart.CompareTo(markers[b].charStart)));
+
+                for (int idx = 0; idx < markers.Length; idx++)
+                {
+                    int m = _orderBuffer[idx];
+                    UniLyricMarker mk = markers[m];
+                    if (mk.charLength <= 0 || mk.charStart < 0 || mk.charStart >= lyrics.Length)
+                        continue;
+
+                    int start = Mathf.Max(cursor, mk.charStart);
+                    int end = Mathf.Min(lyrics.Length, mk.charStart + mk.charLength);
+                    if (end <= start)
+                        continue;
+
+                    if (start > cursor)
+                        AppendColoredSpan(_builder, lyrics, cursor, start - cursor, defaultCol);
+
+                    AppendColoredSpan(_builder, lyrics, start, end - start, _wordColors[m]);
+                    cursor = end;
+                }
+
+                if (cursor < lyrics.Length)
+                    AppendColoredSpan(_builder, lyrics, cursor, lyrics.Length - cursor, defaultCol);
+            }
+
+            _tempContent.text = _builder.ToString();
+            float contentWidth = Mathf.Max(120f, windowWidth - 16f);
+            float neededHeight = _previewStyle.CalcHeight(_tempContent, contentWidth);
+            float boxHeight = Mathf.Clamp(neededHeight + 10f, 52f, 112f);
+
+            Rect rect = GUILayoutUtility.GetRect(10f, boxHeight, GUILayout.ExpandWidth(true));
+            rect.x += 4f;
+            rect.width -= 8f;
+
+            if (Event.current.type == EventType.Repaint)
+            {
+                EditorGUI.DrawRect(rect, new Color(0.08f, 0.09f, 0.11f, 1f));
+                GUI.color = new Color(0.45f, 0.48f, 0.52f);
+                GUI.Label(new Rect(rect.x + 6f, rect.y + 2f, 160f, 14f), "Preview — TextMeshPro", EditorStyles.miniLabel);
                 GUI.color = Color.white;
             }
 
-            if (data == null || string.IsNullOrWhiteSpace(data.lyricsText))
-                return initialRect;
-
-            string[] words = data.Words;
-            if (words.Length == 0)
-                return initialRect;
-
-            float startX = labelWidth + 12f;
-            const float wordH = 26f;
-            const float padding = 6f;
-
-            int totalRows = CountPreviewRows(words, startX, windowWidth, padding);
-            float neededH = 20f + totalRows * wordH + 8f;
-            float actualH = Mathf.Max(minHeight, neededH);
-
-            Rect finalRect = initialRect;
-            if (Mathf.Abs(actualH - initialRect.height) > 0.5f)
-            {
-                finalRect = new Rect(initialRect.x, initialRect.y, initialRect.width, actualH);
-                if (isRepaint)
-                {
-                    EditorGUI.DrawRect(finalRect, new Color(0.07f, 0.07f, 0.07f, 1f));
-                    GUI.color = new Color(0.5f, 0.5f, 0.5f);
-                    GUI.Label(new Rect(8f, finalRect.y + 4f, 160f, 14f),
-                              "scene preview — TextMeshPro", EditorStyles.miniLabel);
-                    GUI.color = Color.white;
-                }
-            }
-
-            if (!isRepaint)
-                return finalRect;
-
-            _wordStyle.normal.textColor = data.defaultColor;
-            _wordActiveStyle.normal.textColor = data.highlightColor;
-            _wordDoneStyle.normal.textColor = data.doneColor;
-
-            int activeIndex = data.GetActiveWordIndex(playheadTime);
-            float cx = startX;
-            float cy = finalRect.y + 20f;
-            float maxX = windowWidth - 16f;
-
-            for (int i = 0; i < words.Length; i++)
-            {
-                GUIStyle style;
-                if (i == activeIndex)
-                    style = _wordActiveStyle;
-                else if (i < activeIndex)
-                    style = _wordDoneStyle;
-                else
-                    style = _wordStyle;
-
-                TempContent.text = words[i];
-                float wordW = style.CalcSize(TempContent).x + padding;
-
-                if (cx + wordW > maxX)
-                {
-                    cx = startX;
-                    cy += wordH;
-                }
-
-                GUI.Label(new Rect(cx, cy, wordW, wordH), TempContent, style);
-                cx += wordW + 4f;
-            }
-
-            return finalRect;
+            Rect textRect = new Rect(rect.x, rect.y + 12f, rect.width, rect.height - 12f);
+            GUI.Label(textRect, _tempContent, _previewStyle);
         }
 
-        private int CountPreviewRows(string[] words, float startX, float windowWidth, float padding)
+        private void EnsureStyle()
         {
-            float cx = startX;
-            int rows = 1;
-            float maxX = windowWidth - 16f;
+            if (_previewStyle != null)
+                return;
 
-            for (int i = 0; i < words.Length; i++)
+            _previewStyle = new GUIStyle(EditorStyles.label)
             {
-                TempContent.text = words[i];
-                float wordW = _wordStyle.CalcSize(TempContent).x + padding;
-
-                if (cx + wordW > maxX)
-                {
-                    cx = startX;
-                    rows++;
-                }
-                cx += wordW + 4f;
-            }
-
-            return rows;
+                richText = true,
+                wordWrap = true,
+                fontSize = 17,
+                fontStyle = FontStyle.Bold,
+                alignment = TextAnchor.MiddleCenter,
+                padding = new RectOffset(10, 10, 4, 6)
+            };
         }
 
-        private void InitStyles()
+        private static void AppendColoredSpan(StringBuilder sb, string text, int start, int length, Color32 color)
         {
-            if (_stylesInitialised) return;
-            _stylesInitialised = true;
-
-            _wordStyle = new GUIStyle(EditorStyles.boldLabel)
-            {
-                fontSize = 18,
-                normal = { textColor = new Color(0.55f, 0.55f, 0.55f) },
-                alignment = TextAnchor.MiddleLeft
-            };
-
-            _wordActiveStyle = new GUIStyle(_wordStyle)
-            {
-                normal = { textColor = Color.white },
-                fontSize = 20
-            };
-
-            _wordDoneStyle = new GUIStyle(_wordStyle)
-            {
-                normal = { textColor = new Color(0.35f, 0.35f, 0.35f) }
-            };
+            sb.Append("<color=#");
+            sb.Append(color.r.ToString("X2"));
+            sb.Append(color.g.ToString("X2"));
+            sb.Append(color.b.ToString("X2"));
+            sb.Append(color.a.ToString("X2"));
+            sb.Append('>');
+            sb.Append(text, start, length);
+            sb.Append("</color>");
         }
     }
 }
